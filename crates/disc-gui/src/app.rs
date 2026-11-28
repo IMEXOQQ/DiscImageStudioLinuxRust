@@ -1,0 +1,3294 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
+
+use disc_burn::{
+    analyze_burn_speed_profile, benchmark_burn_backends, format_rw_disc,
+    parse_burn_telemetry_line, probe_media_info, run_physical_speed_probe, scan_optical_drives,
+    stop_drive_spindle, unmount_device, BackendBenchmarkEntry, BurnExecutor, BurnOptions,
+    BurnTelemetrySample, BurnTool, MediaInfo, OpticalDrive, PhysicalProbeMode,
+    PhysicalSpeedProbeOptions, SpeedAnalysisReport, SpeedPolicy,
+};
+use disc_core::bluray::generate_bluray_layers_iso;
+use disc_core::cd::{
+    generate_cd_calibration_disc, generate_cd_layers_disc, render_cd_track_readback,
+};
+use disc_core::dvd::{
+    generate_dvd_calibration_iso, generate_dvd_layers_iso, render_dvd_iso_readback,
+    GenerationOptions,
+};
+use disc_core::logging;
+use disc_core::preview::{
+    render_calibration_preview, render_design_layers_preview, DesignViewMode,
+};
+use disc_core::solver::{
+    auto_detect_disc_contours, auto_trace_pattern_curves, fit_boundary_curves_with_prior,
+    fit_circle_pratt, fit_fine_curves_and_rings_with_prior, predict_calibration_curves,
+    predict_fine_ring_radii, read_coarse_angle_sweep, rectify_disc_photo,
+    solve_radii_from_coarse_bands, suggest_photo_contours, CalibrationSession, CircleFit,
+    CurveFitResult, CurveTraceSegment, PhotoRectification,
+};
+use disc_core::{
+    compute_calibration_readback_stats, fine_ring_radii_mm, CalibrationPattern,
+    CalibrationReadbackStats, DiscFamily, DiscParameters, DiscPreset, ImageLayer, ImageTransform,
+    LoadedLayer, PresetStore, ProjectDocument, RecentProjectsStore,
+};
+
+use crate::canvas::{
+    DesignCanvasState, LayerDrawItem, PhotoCanvasState, PhotoContourKind,
+};
+use crate::icons::{icon_button, paint_icon, AppIcon};
+use crate::theme::{apply_theme, badge, setup_fonts, AppSettings, ThemePalette};
+use crate::views;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectStage {
+    Design,
+    Generate,
+    Burn,
+}
+
+impl ProjectStage {
+    pub const ALL: [ProjectStage; 3] = [
+        ProjectStage::Design,
+        ProjectStage::Generate,
+        ProjectStage::Burn,
+    ];
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            ProjectStage::Design => "1. Дизайн",
+            ProjectStage::Generate => "2. Генерация",
+            ProjectStage::Burn => "3. Запись",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalibStage {
+    SetupAndTarget,
+    PhotoRectify,
+    PatternTrace,
+    SavePreset,
+}
+
+impl CalibStage {
+    pub const ALL: [CalibStage; 4] = [
+        CalibStage::SetupAndTarget,
+        CalibStage::PhotoRectify,
+        CalibStage::PatternTrace,
+        CalibStage::SavePreset,
+    ];
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            CalibStage::SetupAndTarget => "1. Мишень",
+            CalibStage::PhotoRectify => "2. Перспектива",
+            CalibStage::PatternTrace => "3. Разметка",
+            CalibStage::SavePreset => "4. Пресет",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Launcher,
+    Project(ProjectStage),
+    CalibrationWizard(CalibStage),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesignSubPane {
+    Editor,
+    Layers,
+    PreRender,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveJob {
+    Generating,
+    Burning,
+    Formatting,
+    SpeedProbe,
+    Readback,
+    ProbingDrive,
+}
+
+pub enum WorkerEvent {
+    GenProgress { percent: f32, status: String },
+    GenDone(Result<String, String>),
+    BurnProgress { percent: u32, line: String },
+    BurnDone(Result<String, String>),
+    FormatDone(Result<String, String>),
+    SpeedProbeDone(Result<Vec<BackendBenchmarkEntry>, String>),
+    DriveStopped(Result<String, String>),
+    ReadbackDone(Result<(Vec<u8>, usize), String>),
+    DriveProbed {
+        drives: Vec<OpticalDrive>,
+        media: Option<MediaInfo>,
+    },
+}
+
+pub struct LayerCacheEntry {
+    pub rgba: Arc<(Vec<u8>, usize, usize)>,
+    pub preview_tex: Option<TextureHandle>,
+    pub invert_cached: bool,
+}
+
+#[derive(Clone)]
+pub struct DesignUndoSnapshot {
+    pub layers: Vec<ImageLayer>,
+    pub parameters: DiscParameters,
+    pub selected_layer_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct CalibUndoSnapshot {
+    pub outer_points: Vec<(f64, f64)>,
+    pub hole_points: Vec<(f64, f64)>,
+    pub band_points: Vec<(f64, f64)>,
+    pub boundary_segments: Vec<CurveTraceSegment>,
+    pub fine_arms: Vec<CurveTraceSegment>,
+}
+
+struct PreviewJob {
+    seq: u64,
+    layers: Vec<(ImageLayer, Arc<(Vec<u8>, usize, usize)>)>,
+    params: DiscParameters,
+    dim: usize,
+    mode: DesignViewMode,
+    show_guides: bool,
+}
+
+struct PreviewOutput {
+    seq: u64,
+    dim: usize,
+    rgba: Vec<u8>,
+    error: Option<String>,
+}
+
+pub struct StudioApp {
+    pub settings: AppSettings,
+    pub mode: WorkspaceMode,
+    pub design_subpane: DesignSubPane,
+    pub has_active_project: bool,
+    pub has_active_calibration: bool,
+    pub show_settings_modal: bool,
+    pub show_presets_modal: bool,
+    pub show_new_project_modal: bool,
+    pub show_new_calib_modal: bool,
+    pub show_logs_modal: bool,
+
+    // Project & Presets
+    pub project: ProjectDocument,
+    pub project_path: Option<PathBuf>,
+    pub recents: RecentProjectsStore,
+    pub preset_store: PresetStore,
+    pub launcher_family: DiscFamily,
+    pub launcher_preset_id: String,
+    pub launcher_project_name: String,
+
+    // Undo/Redo stacks
+    pub design_undo: Vec<DesignUndoSnapshot>,
+    pub design_redo: Vec<DesignUndoSnapshot>,
+    pub calib_undo: Vec<CalibUndoSnapshot>,
+    pub calib_redo: Vec<CalibUndoSnapshot>,
+    pub in_continuous_edit: bool,
+
+    // Multi-layer image cache + GPU canvas + async CPU pre-render
+    pub layer_cache: HashMap<String, LayerCacheEntry>,
+    pub selected_layer_id: Option<String>,
+    next_layer_seq: u64,
+    pub design_tex: Option<TextureHandle>,
+    pub design_tex_dim: usize,
+    pub design_canvas: DesignCanvasState,
+    pub preview_dirty: bool,
+    pub preview_rendering: bool,
+    pub preview_seq: u64,
+    pub last_preview_edit: Instant,
+    pub view_mode: DesignViewMode,
+    preview_slot: Arc<(Mutex<Option<PreviewJob>>, Condvar)>,
+    preview_rx: mpsc::Receiver<PreviewOutput>,
+    was_transform_interacting: bool,
+
+    // Generation & Readback
+    pub max_test_sectors: u32,
+    pub gen_percent: f32,
+    pub gen_status: String,
+    pub readback_path: String,
+    pub readback_tex: Option<TextureHandle>,
+    pub readback_status: String,
+    pub readback_deinterleave: bool,
+
+    // Dedicated Calibration Wizard state
+    pub calib_gen_params: DiscParameters,
+    pub calib_params: DiscParameters,
+    pub calib_session: CalibrationSession,
+    pub calib_photo_rgba: Option<(Vec<u8>, usize, usize)>,
+    pub calib_photo_tex: Option<TextureHandle>,
+    pub calib_photo_size: (usize, usize),
+    pub calib_rect_rgba: Option<(Vec<u8>, usize)>,
+    pub calib_rectified_tex: Option<TextureHandle>,
+    pub calib_rectified_radius_mm: f64,
+    pub calib_target_tex: Option<TextureHandle>,
+    pub calib_target_dirty: bool,
+    pub calib_readback_stats: CalibrationReadbackStats,
+    pub calib_dvd_compat_user_chosen: bool,
+    pub calib_sectors_user_edited: bool,
+    pub calib_ring_mode: PhotoContourKind,
+    pub calib_show_photo_circles: bool,
+    pub calib_show_predicted: bool,
+    pub calib_snap_ray: bool,
+    pub calib_ray_angle_deg: Option<f64>,
+    pub calib_photo_canvas: PhotoCanvasState,
+    pub calib_rect_canvas: PhotoCanvasState,
+    pub calib_outer_fit: Option<CircleFit>,
+    pub calib_hole_fit: Option<CircleFit>,
+    pub calib_rect: Option<PhotoRectification>,
+    pub calib_boundary_segments: Vec<CurveTraceSegment>,
+    pub calib_active_boundary_seg: usize,
+    pub calib_fine_arms: Vec<CurveTraceSegment>,
+    pub calib_active_fine_arm: usize,
+    pub calib_predicted_curves: Vec<Vec<(f64, f64)>>,
+    pub calib_fine_predicted_rings: Vec<f64>,
+    pub calib_nominal_fine_rings: Vec<f64>,
+    pub calib_last_fit: Option<CurveFitResult>,
+    pub calib_last_rotation_rad: f64,
+    pub calib_fit_cubic: bool,
+    pub calib_status: String,
+    pub new_preset_name: String,
+    pub new_preset_desc: String,
+    pub last_saved_preset_id: Option<String>,
+    pub calib_burn_speed: f64,
+
+    // Burning & Drives
+    pub drives: Vec<OpticalDrive>,
+    pub selected_drive_idx: usize,
+    pub media_info: Option<MediaInfo>,
+    pub burn_file_path: String,
+    pub burn_speed_policy: SpeedPolicy,
+    pub burn_custom_speed: f64,
+    pub burn_fifo_mb: u32,
+    pub burn_tool: BurnTool,
+    pub allow_rw_overwrite: bool,
+    pub force_dvd_compat: bool,
+    pub auto_eject: bool,
+    pub dry_run: bool,
+    pub confirm_burn: bool,
+    pub burn_percent: u32,
+    pub burn_logs: Vec<String>,
+    pub burn_telemetry: Vec<BurnTelemetrySample>,
+    pub speed_analysis: Option<SpeedAnalysisReport>,
+    pub bench_results: Vec<BackendBenchmarkEntry>,
+    pub probe_mode: PhysicalProbeMode,
+    pub burn_error_dialog: Option<String>,
+
+    // Background worker & status toast
+    pub active_job: Option<ActiveJob>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    tx: mpsc::Sender<WorkerEvent>,
+    rx: mpsc::Receiver<WorkerEvent>,
+    pub toast: Option<(String, Color32, Instant)>,
+}
+
+pub fn timestamped_name(prefix: &str) -> String {
+    format!("{} {}", prefix, Local::now().format("%Y-%m-%d %H-%M"))
+}
+
+fn send_desktop_notification(summary: &str, body: &str) {
+    let sum = summary.to_string();
+    let msg = body.to_string();
+    thread::spawn(move || {
+        let _ = Command::new("notify-send")
+            .args(["-a", "DiscImageStudio", &sum, &msg])
+            .output();
+    });
+}
+
+impl StudioApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_ctx(cc.egui_ctx.clone(), true)
+    }
+
+    pub fn new_with_ctx(egui_ctx: egui::Context, probe_drives_on_start: bool) -> Self {
+        let settings = AppSettings::load();
+        setup_fonts(&egui_ctx);
+        apply_theme(&egui_ctx, settings.theme);
+
+        let (tx, rx) = mpsc::channel();
+        let preset_store = PresetStore::load_default();
+        let recents = RecentProjectsStore::load_default();
+        let calib_session = CalibrationSession::load(&CalibrationSession::autosave_path())
+            .unwrap_or_default();
+
+        // Persistent latest-wins async Burn Pre-render worker
+        let preview_slot = Arc::new((Mutex::new(None::<PreviewJob>), Condvar::new()));
+        let (preview_done_tx, preview_rx) = mpsc::channel::<PreviewOutput>();
+        {
+            let slot = preview_slot.clone();
+            let ui_ctx = egui_ctx.clone();
+            thread::spawn(move || {
+                let (lock, cvar) = &*slot;
+                loop {
+                    let job = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        while guard.is_none() {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        guard.take()
+                    };
+                    let Some(job) = job else {
+                        continue;
+                    };
+                    let loaded: Vec<LoadedLayer<'_>> = job
+                        .layers
+                        .iter()
+                        .map(|(spec, arc)| LoadedLayer {
+                            spec,
+                            rgba: arc.0.as_slice(),
+                            width: arc.1,
+                            height: arc.2,
+                        })
+                        .collect();
+                    let out = match render_design_layers_preview(
+                        &loaded,
+                        &job.params,
+                        job.dim,
+                        job.mode,
+                        job.show_guides,
+                    ) {
+                        Ok(rgba) => PreviewOutput {
+                            seq: job.seq,
+                            dim: job.dim,
+                            rgba,
+                            error: None,
+                        },
+                        Err(e) => PreviewOutput {
+                            seq: job.seq,
+                            dim: job.dim,
+                            rgba: Vec::new(),
+                            error: Some(e.to_string()),
+                        },
+                    };
+                    let _ = preview_done_tx.send(out);
+                    ui_ctx.request_repaint();
+                }
+            });
+        }
+
+        let default_preset_id = preset_store
+            .by_family(DiscFamily::Dvd)
+            .first()
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| "dvd-5-120mm".into());
+
+        let mut default_project = ProjectDocument::new(&timestamped_name("DVD"), DiscFamily::Dvd);
+        if let Some(p) = preset_store.by_id(&default_preset_id) {
+            default_project.parameters = p.apply_to(&default_project.parameters);
+            default_project.preset_id = p.id.clone();
+        }
+        let calib_gen_params = default_project.parameters.clone();
+        let calib_params = calib_gen_params.clone();
+        let calib_snap_ray = calib_session.pattern == CalibrationPattern::Coarse;
+
+        let mut boundary_segs: Vec<CurveTraceSegment> = Vec::new();
+        let mut fine_arms: Vec<CurveTraceSegment> = Vec::new();
+
+        for seg in &calib_session.curve_segments {
+            if calib_session.pattern == CalibrationPattern::Fine {
+                fine_arms.push(seg.clone());
+            } else {
+                boundary_segs.push(seg.clone());
+            }
+        }
+        if boundary_segs.is_empty() {
+            boundary_segs.push(CurveTraceSegment {
+                id: 0,
+                points_mm: Vec::new(),
+            });
+        }
+        if fine_arms.is_empty() {
+            for id in 0..4 {
+                fine_arms.push(CurveTraceSegment {
+                    id,
+                    points_mm: Vec::new(),
+                });
+            }
+        }
+
+        let calib_nominal_fine_rings = fine_ring_radii_mm(&calib_gen_params);
+        let calib_readback_stats =
+            compute_calibration_readback_stats(calib_session.pattern, &calib_gen_params);
+
+        let mut app = Self {
+            burn_tool: settings.default_burn_tool,
+            burn_speed_policy: settings.speed_policy,
+            burn_fifo_mb: settings.burn_fifo_mb,
+            auto_eject: settings.auto_eject,
+            settings,
+            mode: WorkspaceMode::Launcher,
+            design_subpane: DesignSubPane::Editor,
+            has_active_project: false,
+            has_active_calibration: false,
+            show_settings_modal: false,
+            show_presets_modal: false,
+            show_new_project_modal: false,
+            show_new_calib_modal: false,
+            show_logs_modal: false,
+            project: default_project,
+            project_path: None,
+            recents,
+            preset_store,
+            launcher_family: DiscFamily::Dvd,
+            launcher_preset_id: default_preset_id,
+            launcher_project_name: timestamped_name("DVD"),
+            design_undo: Vec::new(),
+            design_redo: Vec::new(),
+            calib_undo: Vec::new(),
+            calib_redo: Vec::new(),
+            in_continuous_edit: false,
+            layer_cache: HashMap::new(),
+            selected_layer_id: None,
+            next_layer_seq: 1,
+            design_tex: None,
+            design_tex_dim: 0,
+            design_canvas: DesignCanvasState::default(),
+            preview_dirty: true,
+            preview_rendering: false,
+            preview_seq: 0,
+            last_preview_edit: Instant::now(),
+            view_mode: DesignViewMode::Burn,
+            preview_slot,
+            preview_rx,
+            was_transform_interacting: false,
+            max_test_sectors: 0,
+            gen_percent: 0.0,
+            gen_status: "Готов к сборке образа".into(),
+            readback_path: String::new(),
+            readback_tex: None,
+            readback_status: "Выберите сгенерированный .iso или .wav".into(),
+            readback_deinterleave: true,
+            calib_gen_params,
+            calib_params,
+            calib_session,
+            calib_photo_rgba: None,
+            calib_photo_tex: None,
+            calib_photo_size: (0, 0),
+            calib_rect_rgba: None,
+            calib_rectified_tex: None,
+            calib_rectified_radius_mm: 62.0,
+            calib_target_tex: None,
+            calib_target_dirty: true,
+            calib_readback_stats,
+            calib_dvd_compat_user_chosen: false,
+            calib_sectors_user_edited: false,
+            calib_ring_mode: PhotoContourKind::OuterRim,
+            calib_show_photo_circles: false,
+            calib_show_predicted: false,
+            calib_snap_ray,
+            calib_ray_angle_deg: None,
+            calib_photo_canvas: PhotoCanvasState::default(),
+            calib_rect_canvas: PhotoCanvasState::default(),
+            calib_outer_fit: None,
+            calib_hole_fit: None,
+            calib_rect: None,
+            calib_boundary_segments: boundary_segs,
+            calib_active_boundary_seg: 0,
+            calib_fine_arms: fine_arms,
+            calib_active_fine_arm: 0,
+            calib_predicted_curves: Vec::new(),
+            calib_fine_predicted_rings: Vec::new(),
+            calib_nominal_fine_rings,
+            calib_last_fit: None,
+            calib_last_rotation_rad: 0.0,
+            calib_fit_cubic: true,
+            calib_status: "Шаг 1: выберите или запишите мишень.".into(),
+            new_preset_name: timestamped_name("Пресет DVD"),
+            new_preset_desc: String::new(),
+            last_saved_preset_id: None,
+            calib_burn_speed: 4.0,
+            drives: Vec::new(),
+            selected_drive_idx: 0,
+            media_info: None,
+            burn_file_path: String::new(),
+            burn_custom_speed: 4.0,
+            allow_rw_overwrite: false,
+            force_dvd_compat: false,
+            dry_run: false,
+            confirm_burn: false,
+            burn_percent: 0,
+            burn_logs: Vec::new(),
+            burn_telemetry: Vec::new(),
+            speed_analysis: None,
+            bench_results: Vec::new(),
+            probe_mode: PhysicalProbeMode::SimulateDummy,
+            burn_error_dialog: None,
+            active_job: None,
+            cancel_flag: None,
+            tx,
+            rx,
+            toast: None,
+        };
+        if probe_drives_on_start {
+            app.refresh_drives();
+        }
+        app
+    }
+
+    pub fn palette(&self) -> ThemePalette {
+        ThemePalette::for_preset(self.settings.theme)
+    }
+
+    pub fn apply_and_save_settings(&mut self, ctx: &egui::Context) {
+        apply_theme(ctx, self.settings.theme);
+        self.burn_tool = self.settings.default_burn_tool;
+        self.burn_speed_policy = self.settings.speed_policy;
+        self.burn_fifo_mb = self.settings.burn_fifo_mb;
+        self.auto_eject = self.settings.auto_eject;
+        self.mark_preview_dirty();
+        self.settings.save();
+    }
+
+    pub fn mark_preview_dirty(&mut self) {
+        self.preview_dirty = true;
+        self.last_preview_edit = Instant::now();
+    }
+
+    pub fn notify(&mut self, msg: impl Into<String>, color: Color32) {
+        let s = msg.into();
+        logging::log_info("ui", &s);
+        self.toast = Some((s, color, Instant::now()));
+    }
+
+    pub fn active_preset_name(&self) -> String {
+        self.preset_store
+            .by_id(&self.project.preset_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Пользовательский".into())
+    }
+
+    // -------------------------------------------------------------------------
+    // Undo / Redo Stacks & Micro-Nudging
+    // -------------------------------------------------------------------------
+
+    pub fn capture_design_snapshot(&self) -> DesignUndoSnapshot {
+        DesignUndoSnapshot {
+            layers: self.project.layers.clone(),
+            parameters: self.project.parameters.clone(),
+            selected_layer_id: self.selected_layer_id.clone(),
+        }
+    }
+
+    pub fn commit_design_undo_gesture(&mut self, pointer_down: bool, snap: DesignUndoSnapshot) {
+        if !pointer_down || !self.in_continuous_edit {
+            self.design_undo.push(snap);
+            if self.design_undo.len() > 40 {
+                self.design_undo.remove(0);
+            }
+            self.design_redo.clear();
+            if pointer_down {
+                self.in_continuous_edit = true;
+            }
+        }
+    }
+
+    pub fn push_design_undo(&mut self) {
+        let snap = self.capture_design_snapshot();
+        self.commit_design_undo_gesture(false, snap);
+    }
+
+    pub fn undo_design(&mut self) {
+        let pal = self.palette();
+        if let Some(prev) = self.design_undo.pop() {
+            self.design_redo.push(DesignUndoSnapshot {
+                layers: self.project.layers.clone(),
+                parameters: self.project.parameters.clone(),
+                selected_layer_id: self.selected_layer_id.clone(),
+            });
+            self.project.layers = prev.layers;
+            self.project.parameters = prev.parameters;
+            self.selected_layer_id = prev.selected_layer_id;
+            self.mark_preview_dirty();
+            self.notify("Отмена действия (Undo)", pal.text_muted);
+        }
+    }
+
+    pub fn redo_design(&mut self) {
+        let pal = self.palette();
+        if let Some(nxt) = self.design_redo.pop() {
+            self.design_undo.push(DesignUndoSnapshot {
+                layers: self.project.layers.clone(),
+                parameters: self.project.parameters.clone(),
+                selected_layer_id: self.selected_layer_id.clone(),
+            });
+            self.project.layers = nxt.layers;
+            self.project.parameters = nxt.parameters;
+            self.selected_layer_id = nxt.selected_layer_id;
+            self.mark_preview_dirty();
+            self.notify("Повтор действия (Redo)", pal.text_muted);
+        }
+    }
+
+    pub fn capture_calib_snapshot(&self) -> CalibUndoSnapshot {
+        CalibUndoSnapshot {
+            outer_points: self.calib_session.outer_points.clone(),
+            hole_points: self.calib_session.hole_points.clone(),
+            band_points: self.calib_session.band_points.clone(),
+            boundary_segments: self.calib_boundary_segments.clone(),
+            fine_arms: self.calib_fine_arms.clone(),
+        }
+    }
+
+    pub fn commit_calib_undo_gesture(&mut self, pointer_down: bool, snap: CalibUndoSnapshot) {
+        if !pointer_down || !self.in_continuous_edit {
+            self.calib_undo.push(snap);
+            if self.calib_undo.len() > 40 {
+                self.calib_undo.remove(0);
+            }
+            self.calib_redo.clear();
+            if pointer_down {
+                self.in_continuous_edit = true;
+            }
+        }
+    }
+
+    pub fn push_calib_undo(&mut self) {
+        let snap = self.capture_calib_snapshot();
+        self.commit_calib_undo_gesture(false, snap);
+    }
+
+    pub fn undo_calib(&mut self) {
+        let pal = self.palette();
+        if let Some(prev) = self.calib_undo.pop() {
+            self.calib_redo.push(CalibUndoSnapshot {
+                outer_points: self.calib_session.outer_points.clone(),
+                hole_points: self.calib_session.hole_points.clone(),
+                band_points: self.calib_session.band_points.clone(),
+                boundary_segments: self.calib_boundary_segments.clone(),
+                fine_arms: self.calib_fine_arms.clone(),
+            });
+            self.calib_session.outer_points = prev.outer_points;
+            self.calib_session.hole_points = prev.hole_points;
+            self.calib_session.band_points = prev.band_points;
+            self.calib_boundary_segments = prev.boundary_segments;
+            self.calib_fine_arms = prev.fine_arms;
+            self.calib_show_photo_circles = false;
+            self.notify("Калибровка: отмена (Undo)", pal.text_muted);
+        }
+    }
+
+    pub fn redo_calib(&mut self) {
+        let pal = self.palette();
+        if let Some(nxt) = self.calib_redo.pop() {
+            self.calib_undo.push(CalibUndoSnapshot {
+                outer_points: self.calib_session.outer_points.clone(),
+                hole_points: self.calib_session.hole_points.clone(),
+                band_points: self.calib_session.band_points.clone(),
+                boundary_segments: self.calib_boundary_segments.clone(),
+                fine_arms: self.calib_fine_arms.clone(),
+            });
+            self.calib_session.outer_points = nxt.outer_points;
+            self.calib_session.hole_points = nxt.hole_points;
+            self.calib_session.band_points = nxt.band_points;
+            self.calib_boundary_segments = nxt.boundary_segments;
+            self.calib_fine_arms = nxt.fine_arms;
+            self.notify("Калибровка: повтор (Redo)", pal.text_muted);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Project Creation, Modal Forms, Preset Application & Wizard Entry
+    // -------------------------------------------------------------------------
+
+    pub fn open_new_project_modal(&mut self) {
+        self.launcher_project_name = timestamped_name(self.launcher_family.label());
+        self.show_new_project_modal = true;
+    }
+
+    pub fn open_new_calib_modal(&mut self) {
+        self.new_preset_name = timestamped_name(&format!("Калибр. {}", self.calib_gen_params.family.label()));
+        self.show_new_calib_modal = true;
+    }
+
+    pub fn select_launcher_family(&mut self, family: DiscFamily) {
+        self.launcher_family = family;
+        if let Some(first) = self.preset_store.by_family(family).first() {
+            self.launcher_preset_id = first.id.clone();
+        }
+        self.launcher_project_name = timestamped_name(family.label());
+    }
+
+    pub fn start_project_with_preset(&mut self, preset_id: &str, project_name: &str) {
+        let pal = self.palette();
+        let name = if project_name.trim().is_empty() {
+            timestamped_name(self.launcher_family.label())
+        } else {
+            project_name.trim().to_string()
+        };
+        let preset_opt = self.preset_store.by_id(preset_id).cloned();
+        let family = preset_opt
+            .as_ref()
+            .map(|p| p.family)
+            .unwrap_or(self.launcher_family);
+
+        self.project = ProjectDocument::new(&name, family);
+        if let Some(ref p) = preset_opt {
+            self.project.parameters = p.apply_to(&self.project.parameters);
+            self.project.preset_id = p.id.clone();
+            self.apply_preset_burn_hints(p);
+        }
+        self.project_path = None;
+        self.layer_cache.clear();
+        self.selected_layer_id = None;
+        self.design_undo.clear();
+        self.design_redo.clear();
+        self.design_tex = None;
+        self.has_active_project = true;
+        self.show_new_project_modal = false;
+        self.mark_preview_dirty();
+        self.mode = WorkspaceMode::Project(ProjectStage::Design);
+        self.notify(format!("Открыт проект «{}»", name), pal.success);
+    }
+
+    pub fn apply_preset_burn_hints(&mut self, preset: &DiscPreset) {
+        if let Some(spd) = preset.calibrated_speed {
+            self.burn_custom_speed = spd;
+            self.calib_burn_speed = spd;
+            if preset.pass_speed_flag == Some(false) {
+                self.burn_speed_policy = SpeedPolicy::DriveNativeNoFlag;
+            } else if spd < 1.0 {
+                self.burn_speed_policy = SpeedPolicy::Exact(spd);
+            } else {
+                self.burn_speed_policy = SpeedPolicy::Custom(spd);
+            }
+        }
+        if let Some(ref tool_str) = preset.preferred_burn_tool {
+            self.burn_tool = match tool_str.as_str() {
+                "growisofs" => BurnTool::Growisofs,
+                "cdrskin" => BurnTool::Cdrskin,
+                "xorriso" => BurnTool::Xorriso,
+                _ => BurnTool::Auto,
+            };
+        }
+        if let Some(fifo) = preset.burn_fifo_mb {
+            self.burn_fifo_mb = fifo.clamp(16, 256);
+        }
+    }
+
+    pub fn save_burn_hints_to_current_preset(&mut self) {
+        let pal = self.palette();
+        let pid = self.project.preset_id.clone();
+        let Some(mut preset) = self.preset_store.by_id(&pid).cloned() else {
+            self.notify("Активный пресет не найден", pal.warning);
+            return;
+        };
+        let speed_val = match self.burn_speed_policy {
+            SpeedPolicy::Custom(v) | SpeedPolicy::Exact(v) if v.is_finite() && v > 0.0 => Some(v),
+            _ => Some(self.burn_custom_speed.max(0.1)),
+        };
+        preset.calibrated_speed = speed_val;
+        preset.preferred_burn_tool = Some(match self.burn_tool {
+            BurnTool::Auto => "auto".into(),
+            BurnTool::Growisofs => "growisofs".into(),
+            BurnTool::Cdrskin => "cdrskin".into(),
+            BurnTool::Xorriso => "xorriso".into(),
+        });
+        preset.burn_fifo_mb = Some(self.burn_fifo_mb);
+        preset.pass_speed_flag = Some(!matches!(
+            self.burn_speed_policy,
+            SpeedPolicy::DriveNativeNoFlag
+        ));
+        if let Some(ref media) = self.media_info {
+            if let Some(ref mid) = media.media_id {
+                if !preset.media_id_hints.iter().any(|h| h == mid) {
+                    preset.media_id_hints.push(mid.clone());
+                }
+            }
+        }
+        match self.preset_store.save_user_preset(preset) {
+            Ok(()) => self.notify("Скорость и бэкенд сохранены в пресет", pal.success),
+            Err(e) => self.notify(e.to_string(), pal.danger),
+        }
+    }
+
+    /// Upgrades DVD calibration write compatibility to WriteSafeStrong when an RW/RE disc is in
+    /// the drive, unless the user already chose a compatibility mode manually in Step 1.
+    pub fn sync_rw_calibration_compat(&mut self) {
+        if self.calib_dvd_compat_user_chosen {
+            return;
+        }
+        let is_rw = self
+            .media_info
+            .as_ref()
+            .map(|m| m.present && m.is_rewritable)
+            .unwrap_or(false);
+        if is_rw
+            && self.calib_gen_params.family == DiscFamily::Dvd
+            && matches!(
+                self.calib_gen_params.dvd_read_compatibility,
+                disc_core::DvdReadCompatibilityMode::Off
+                    | disc_core::DvdReadCompatibilityMode::WriteSafeLight
+            )
+        {
+            self.calib_gen_params.dvd_read_compatibility =
+                disc_core::DvdReadCompatibilityMode::WriteSafeStrong;
+            self.calib_params.dvd_read_compatibility =
+                disc_core::DvdReadCompatibilityMode::WriteSafeStrong;
+            self.calib_target_dirty = true;
+        }
+    }
+
+    /// Reads `total_sectors` from the inserted optical medium (if probed and > 0) into calibration parameters.
+    pub fn apply_media_sectors_to_calibration(&mut self, force: bool) -> bool {
+        let Some(ref m) = self.media_info else {
+            return false;
+        };
+        if !m.present || m.total_sectors == 0 {
+            return false;
+        }
+        let up = m.media_type.to_ascii_uppercase();
+        let media_fam = if up.contains("CD") {
+            DiscFamily::Cd
+        } else if up.contains("BD") {
+            DiscFamily::BluRay
+        } else {
+            DiscFamily::Dvd
+        };
+        if !force && media_fam != self.calib_gen_params.family {
+            return false;
+        }
+        let total = m.total_sectors.min(u32::MAX as u64) as u32;
+        if total == 0 {
+            return false;
+        }
+        if force && media_fam != self.calib_gen_params.family {
+            self.calib_gen_params.family = media_fam;
+            if let Some(p) = self.preset_store.by_family(media_fam).first() {
+                self.calib_gen_params = p.apply_to(&self.calib_gen_params);
+            }
+            self.calib_params = self.calib_gen_params.clone();
+        }
+        let usable = if media_fam == DiscFamily::Cd {
+            total.saturating_sub(2).max(1)
+        } else {
+            total
+        };
+        self.calib_gen_params.total_sectors = total;
+        self.calib_gen_params.usable_sectors = usable;
+        self.calib_params.total_sectors = total;
+        self.calib_params.usable_sectors = usable;
+        self.calib_nominal_fine_rings = fine_ring_radii_mm(&self.calib_gen_params);
+        self.calib_target_dirty = true;
+        true
+    }
+
+    pub fn enter_calibration_wizard(&mut self, base_preset_id: Option<&str>) {
+        let from_modal = self.show_new_calib_modal;
+        if let Some(id) = base_preset_id {
+            if let Some(p) = self.preset_store.by_id(id).cloned() {
+                self.calib_gen_params = p.apply_to(&self.calib_gen_params);
+                self.calib_params = self.calib_gen_params.clone();
+                self.apply_preset_burn_hints(&p);
+                if !from_modal || self.new_preset_name.trim().is_empty() {
+                    self.new_preset_name = timestamped_name(&format!("{} (Калибр.)", p.family.label()));
+                }
+            }
+        } else if !from_modal || self.new_preset_name.trim().is_empty() {
+            self.new_preset_name = timestamped_name(&format!("Калибр. {}", self.calib_gen_params.family.label()));
+        }
+        self.calib_dvd_compat_user_chosen = false;
+        self.calib_sectors_user_edited = false;
+        self.sync_rw_calibration_compat();
+        self.apply_media_sectors_to_calibration(false);
+        self.calib_nominal_fine_rings = fine_ring_radii_mm(&self.calib_gen_params);
+        self.calib_target_dirty = true;
+        self.calib_snap_ray = self.calib_session.pattern == CalibrationPattern::Coarse;
+        self.last_saved_preset_id = None;
+        self.has_active_calibration = true;
+        self.show_new_calib_modal = false;
+        self.mode = WorkspaceMode::CalibrationWizard(CalibStage::SetupAndTarget);
+    }
+
+    pub fn apply_preset_to_project(&mut self, preset_id: &str) {
+        let pal = self.palette();
+        if let Some(p) = self.preset_store.by_id(preset_id).cloned() {
+            self.push_design_undo();
+            self.project.parameters = p.apply_to(&self.project.parameters);
+            self.project.preset_id = p.id.clone();
+            self.apply_preset_burn_hints(&p);
+            self.mark_preview_dirty();
+            self.notify(format!("Применён пресет: {}", p.name), pal.success);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Layer PNG/JPG Design Engine
+    // -------------------------------------------------------------------------
+
+    fn next_layer_id(&mut self) -> String {
+        let id = format!("layer-{}", self.next_layer_seq);
+        self.next_layer_seq += 1;
+        id
+    }
+
+    pub fn cache_image_path(&mut self, path: &Path) -> Result<(usize, usize), String> {
+        let key = path.to_string_lossy().to_string();
+        if let Some(entry) = self.layer_cache.get(&key) {
+            return Ok((entry.rgba.1, entry.rgba.2));
+        }
+        let img = image::open(path).map_err(|e| format!("Ошибка открытия изображения: {}", e))?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let entry = LayerCacheEntry {
+            rgba: Arc::new((rgba.into_raw(), w as usize, h as usize)),
+            preview_tex: None,
+            invert_cached: false,
+        };
+        self.layer_cache.insert(key, entry);
+        Ok((w as usize, h as usize))
+    }
+
+    pub fn add_layer_from_path(&mut self, path: &Path) {
+        let pal = self.palette();
+        match self.cache_image_path(path) {
+            Ok((w, h)) => {
+                self.push_design_undo();
+                let id = self.next_layer_id();
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Слой")
+                    .to_string();
+                let layer = ImageLayer {
+                    id: id.clone(),
+                    name,
+                    image_path: path.to_string_lossy().to_string(),
+                    visible: true,
+                    opacity: 1.0,
+                    transform: ImageTransform::default(),
+                    brightness: 0.0,
+                    contrast: 1.0,
+                    dither_strength_override: None,
+                    dither_algorithm_override: None,
+                };
+                self.project.layers.push(layer);
+                self.project.image_path = path.to_string_lossy().to_string();
+                self.selected_layer_id = Some(id);
+                self.mark_preview_dirty();
+                self.notify(format!("Добавлен слой ({}×{})", w, h), pal.success);
+            }
+            Err(e) => self.notify(e, pal.danger),
+        }
+    }
+
+    pub fn selected_layer_index(&self) -> Option<usize> {
+        let sel = self.selected_layer_id.as_ref()?;
+        self.project.layers.iter().position(|l| &l.id == sel)
+    }
+
+    pub fn remove_layer(&mut self, idx: usize) {
+        if idx < self.project.layers.len() {
+            self.push_design_undo();
+            let removed = self.project.layers.remove(idx);
+            if self.selected_layer_id.as_deref() == Some(&removed.id) {
+                self.selected_layer_id = self
+                    .project
+                    .layers
+                    .get(idx.min(self.project.layers.len().saturating_sub(1)))
+                    .map(|l| l.id.clone());
+            }
+            self.mark_preview_dirty();
+        }
+    }
+
+    pub fn move_layer_up(&mut self, idx: usize) {
+        if idx + 1 < self.project.layers.len() {
+            self.push_design_undo();
+            self.project.layers.swap(idx, idx + 1);
+            self.mark_preview_dirty();
+        }
+    }
+
+    pub fn move_layer_down(&mut self, idx: usize) {
+        if idx > 0 && idx < self.project.layers.len() {
+            self.push_design_undo();
+            self.project.layers.swap(idx, idx - 1);
+            self.mark_preview_dirty();
+        }
+    }
+
+    pub fn promote_legacy_image_if_needed(&mut self) {
+        if self.project.layers.is_empty() && !self.project.image_path.trim().is_empty() {
+            let p = PathBuf::from(&self.project.image_path);
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Слой 1")
+                .to_string();
+            let id = self.next_layer_id();
+            self.project.layers.push(ImageLayer {
+                id: id.clone(),
+                name,
+                image_path: self.project.image_path.clone(),
+                visible: true,
+                opacity: 1.0,
+                transform: self.project.parameters.transform.clone(),
+                brightness: 0.0,
+                contrast: 1.0,
+                dither_strength_override: None,
+                dither_algorithm_override: None,
+            });
+            self.selected_layer_id = Some(id);
+        }
+    }
+
+    pub fn sync_layer_textures(&mut self, ctx: &egui::Context) {
+        let mut to_load = Vec::new();
+        for layer in &self.project.layers {
+            if !layer.image_path.is_empty() && !self.layer_cache.contains_key(&layer.image_path) {
+                to_load.push(PathBuf::from(&layer.image_path));
+            }
+        }
+        for p in to_load {
+            if p.exists() {
+                let _ = self.cache_image_path(&p);
+            }
+        }
+
+        let mut desired_invert: HashMap<String, bool> = HashMap::new();
+        for layer in &self.project.layers {
+            desired_invert.insert(layer.image_path.clone(), layer.transform.invert_colors);
+        }
+
+        for (path_key, entry) in &mut self.layer_cache {
+            let inv = *desired_invert.get(path_key).unwrap_or(&false);
+            if entry.preview_tex.is_some() && entry.invert_cached == inv {
+                continue;
+            }
+            let (raw, w, h) = (&entry.rgba.0, entry.rgba.1, entry.rgba.2);
+            let max_tex_side = 1440usize;
+            let (tw, th, src_pixels): (usize, usize, Vec<u8>) = if w > max_tex_side || h > max_tex_side
+            {
+                let img = image::RgbaImage::from_raw(w as u32, h as u32, raw.clone())
+                    .expect("valid rgba");
+                let aspect = w as f64 / h.max(1) as f64;
+                let (nw, nh) = if w >= h {
+                    (max_tex_side, ((max_tex_side as f64 / aspect).round() as usize).max(1))
+                } else {
+                    (((max_tex_side as f64 * aspect).round() as usize).max(1), max_tex_side)
+                };
+                let resized = image::imageops::resize(
+                    &img,
+                    nw as u32,
+                    nh as u32,
+                    image::imageops::FilterType::Triangle,
+                );
+                (nw, nh, resized.into_raw())
+            } else {
+                (w, h, raw.clone())
+            };
+
+            let mut pixels = src_pixels;
+            if inv {
+                for px in pixels.chunks_exact_mut(4) {
+                    px[0] = 255 - px[0];
+                    px[1] = 255 - px[1];
+                    px[2] = 255 - px[2];
+                }
+            }
+            let color_img = ColorImage::from_rgba_unmultiplied([tw, th], &pixels);
+            entry.preview_tex = Some(ctx.load_texture(
+                format!("layer_gpu_{}", path_key),
+                color_img,
+                TextureOptions::LINEAR,
+            ));
+            entry.invert_cached = inv;
+        }
+    }
+
+    pub fn build_layer_draw_items<'a>(
+        layers: &'a [ImageLayer],
+        layer_cache: &'a HashMap<String, LayerCacheEntry>,
+    ) -> Vec<LayerDrawItem<'a>> {
+        layers
+            .iter()
+            .map(|layer| {
+                if let Some(entry) = layer_cache.get(&layer.image_path) {
+                    LayerDrawItem {
+                        tex: entry.preview_tex.as_ref(),
+                        img_size: (entry.rgba.1, entry.rgba.2),
+                        layer,
+                    }
+                } else {
+                    LayerDrawItem {
+                        tex: None,
+                        img_size: (1, 1),
+                        layer,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub fn pump_design_preview(&mut self, ctx: &egui::Context) {
+        while let Ok(out) = self.preview_rx.try_recv() {
+            if out.seq >= self.preview_seq {
+                self.preview_rendering = false;
+            }
+            if let Some(err) = out.error {
+                let pal = self.palette();
+                self.notify(format!("Превью: {}", err), pal.warning);
+                continue;
+            }
+            if out.seq >= self.preview_seq.saturating_sub(1) && !out.rgba.is_empty() {
+                let color_img = ColorImage::from_rgba_unmultiplied([out.dim, out.dim], &out.rgba);
+                self.design_tex = Some(ctx.load_texture(
+                    "design_prerender",
+                    color_img,
+                    TextureOptions::LINEAR,
+                ));
+                self.design_tex_dim = out.dim;
+            }
+        }
+
+        let interacting = self.design_canvas.is_interacting;
+        if self.was_transform_interacting && !interacting {
+            self.mark_preview_dirty();
+        }
+        self.was_transform_interacting = interacting;
+
+        if !self.preview_dirty {
+            return;
+        }
+        let debounce = if interacting {
+            Duration::from_millis(160)
+        } else {
+            Duration::from_millis(35)
+        };
+        if self.last_preview_edit.elapsed() < debounce {
+            ctx.request_repaint_after(Duration::from_millis(25));
+            return;
+        }
+
+        self.preview_dirty = false;
+        self.preview_seq += 1;
+        self.preview_rendering = true;
+        let dim = if interacting { 340 } else { 520 };
+        let layers_payload: Vec<(ImageLayer, Arc<(Vec<u8>, usize, usize)>)> = self
+            .project
+            .layers
+            .iter()
+            .filter_map(|layer| {
+                self.layer_cache
+                    .get(&layer.image_path)
+                    .map(|e| (layer.clone(), e.rgba.clone()))
+            })
+            .collect();
+
+        let job = PreviewJob {
+            seq: self.preview_seq,
+            layers: layers_payload,
+            params: self.project.parameters.clone(),
+            dim,
+            mode: self.view_mode,
+            show_guides: self.settings.show_guides,
+        };
+        let (lock, cvar) = &*self.preview_slot;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(job);
+            cvar.notify_one();
+        }
+    }
+
+    pub fn open_project_file(&mut self, path: &Path) {
+        let pal = self.palette();
+        match ProjectDocument::load(path) {
+            Ok(doc) => {
+                self.project = doc;
+                self.project_path = Some(path.to_path_buf());
+                self.layer_cache.clear();
+                self.design_undo.clear();
+                self.design_redo.clear();
+                self.promote_legacy_image_if_needed();
+                self.selected_layer_id = self.project.layers.first().map(|l| l.id.clone());
+                let _ = self
+                    .recents
+                    .add(path, &self.project.name, self.project.parameters.family);
+                if !self.project.output_path.is_empty() {
+                    self.burn_file_path = self.project.output_path.clone();
+                }
+                if let Some(p) = self.preset_store.by_id(&self.project.preset_id).cloned() {
+                    self.apply_preset_burn_hints(&p);
+                }
+                self.has_active_project = true;
+                self.mark_preview_dirty();
+                self.mode = WorkspaceMode::Project(ProjectStage::Design);
+                self.notify("Проект загружен", pal.success);
+            }
+            Err(e) => self.notify(format!("Ошибка открытия проекта: {}", e), pal.danger),
+        }
+    }
+
+    pub fn save_project_file(&mut self, path: &Path) {
+        let pal = self.palette();
+        match self.project.save(path) {
+            Ok(()) => {
+                self.project_path = Some(path.to_path_buf());
+                let _ = self
+                    .recents
+                    .add(path, &self.project.name, self.project.parameters.family);
+                self.notify("Проект сохранён", pal.success);
+            }
+            Err(e) => self.notify(format!("Ошибка сохранения проекта: {}", e), pal.danger),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Calibration Wizard Helpers (Perspective on Demand + Flexible Fine + CV Auto)
+    // -------------------------------------------------------------------------
+
+    pub fn refresh_calibration_target_preview(&mut self, ctx: &egui::Context) {
+        if !self.calib_target_dirty {
+            return;
+        }
+        self.calib_target_dirty = false;
+        self.calib_readback_stats =
+            compute_calibration_readback_stats(self.calib_session.pattern, &self.calib_gen_params);
+        let dim = 420;
+        if let Ok(rgba) = render_calibration_preview(
+            self.calib_session.pattern,
+            &self.calib_gen_params,
+            dim,
+            false,
+        ) {
+            let img = ColorImage::from_rgba_unmultiplied([dim, dim], &rgba);
+            self.calib_target_tex = Some(ctx.load_texture(
+                "calib_target_preview",
+                img,
+                TextureOptions::LINEAR,
+            ));
+        }
+    }
+
+    pub fn load_calibration_photo(&mut self, ctx: &egui::Context, path: &Path) {
+        let pal = self.palette();
+        match image::open(path) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let raw = rgba.into_raw();
+                self.calib_photo_size = (w as usize, h as usize);
+                let color_img =
+                    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &raw);
+                self.calib_photo_tex = Some(ctx.load_texture(
+                    "calib_photo_tex",
+                    color_img,
+                    TextureOptions::LINEAR,
+                ));
+                self.calib_photo_rgba = Some((raw, w as usize, h as usize));
+                self.calib_session.photo_path = path.to_string_lossy().to_string();
+                self.calib_photo_canvas = PhotoCanvasState::default();
+                if self.calib_session.outer_points.is_empty()
+                    && self.calib_session.hole_points.is_empty()
+                {
+                    let (outer, hole) = suggest_photo_contours(w as usize, h as usize, 6);
+                    self.calib_session.outer_points = outer;
+                    self.calib_session.hole_points = hole;
+                }
+                self.calib_show_photo_circles = false;
+                self.calib_outer_fit = None;
+                self.calib_hole_fit = None;
+                self.calib_rectified_tex = None;
+                self.calib_rect_rgba = None;
+                self.calib_session.fine_ring_radii_mm.clear();
+                self.calib_fine_predicted_rings.clear();
+                self.calib_status = format!(
+                    "Фото {}×{}: расставьте точки по краю и отверстию, затем нажмите «Рассчитать контуры».",
+                    w, h
+                );
+                self.notify(format!("Фото {}×{} загружено", w, h), pal.success);
+            }
+            Err(e) => self.notify(format!("Ошибка фото: {}", e), pal.danger),
+        }
+    }
+
+    pub fn auto_suggest_photo_contours(&mut self) {
+        let (w, h) = self.calib_photo_size;
+        if w > 0 && h > 0 {
+            self.push_calib_undo();
+            let (outer, hole) = suggest_photo_contours(w, h, 6);
+            self.calib_session.outer_points = outer;
+            self.calib_session.hole_points = hole;
+            self.calib_show_photo_circles = false;
+        }
+    }
+
+    pub fn run_cv_auto_contours(&mut self) {
+        let pal = self.palette();
+        let Some((ref raw, w, h)) = self.calib_photo_rgba else {
+            self.notify("Сначала загрузите фото диска", pal.warning);
+            return;
+        };
+        match auto_detect_disc_contours(
+            raw,
+            w,
+            h,
+            self.calib_session.physical_outer_mm,
+            self.calib_session.physical_hole_mm,
+        ) {
+            Ok((outer, hole)) => {
+                self.push_calib_undo();
+                self.calib_session.outer_points = outer;
+                self.calib_session.hole_points = hole;
+                self.recompute_calibration_circles();
+                self.calib_show_photo_circles = true;
+                self.notify("Контуры диска определены (CV)", pal.success);
+            }
+            Err(e) => self.notify(e.to_string(), pal.danger),
+        }
+    }
+
+    pub fn recompute_calibration_circles(&mut self) {
+        self.calib_outer_fit = fit_circle_pratt(&self.calib_session.outer_points).ok();
+        self.calib_hole_fit = fit_circle_pratt(&self.calib_session.hole_points).ok();
+        self.calib_show_photo_circles = self.calib_outer_fit.is_some() || self.calib_hole_fit.is_some();
+    }
+
+    pub fn rectify_calibration_photo(&mut self, ctx: &egui::Context) {
+        let pal = self.palette();
+        if self.calib_photo_rgba.is_none() {
+            self.notify("Сначала выберите фотографию диска", pal.warning);
+            return;
+        }
+        self.recompute_calibration_circles();
+        let Some((ref src_raw, w, h)) = self.calib_photo_rgba else {
+            return;
+        };
+        match rectify_disc_photo(
+            &self.calib_session.outer_points,
+            &self.calib_session.hole_points,
+            self.calib_session.physical_outer_mm,
+            self.calib_session.physical_hole_mm,
+        ) {
+            Ok(rect) => {
+                let canvas_r = (self.calib_session.physical_outer_mm + 3.0).max(44.0);
+                let out_dim = 720usize;
+                match rect.rectify_rgba(src_raw, w, h, canvas_r, out_dim) {
+                    Ok(rect_rgba) => {
+                        let color_img =
+                            ColorImage::from_rgba_unmultiplied([out_dim, out_dim], &rect_rgba);
+                        self.calib_rectified_tex = Some(ctx.load_texture(
+                            "calib_rectified_tex",
+                            color_img,
+                            TextureOptions::LINEAR,
+                        ));
+                        self.calib_rect_rgba = Some((rect_rgba, out_dim));
+                        self.calib_rectified_radius_mm = canvas_r;
+                        self.calib_rect = Some(rect);
+                        self.calib_rect_canvas = PhotoCanvasState::default();
+                        self.calib_show_predicted = false;
+                        self.mode = WorkspaceMode::CalibrationWizard(CalibStage::PatternTrace);
+                        self.calib_status = "Перспектива выровнена. Разметьте точки мишени.".into();
+                        self.notify("Перспектива диска выровнена", pal.success);
+                    }
+                    Err(e) => self.notify(e.to_string(), pal.danger),
+                }
+            }
+            Err(e) => {
+                self.calib_status = format!("Недостаточно точек контура: {}", e);
+                self.notify(e.to_string(), pal.warning);
+            }
+        }
+    }
+
+    pub fn align_calibration_points_to_ray(&mut self) {
+        if self.calib_session.band_points.is_empty() {
+            return;
+        }
+        self.push_calib_undo();
+        let anchor = self
+            .calib_ray_angle_deg
+            .unwrap_or_else(|| {
+                let (x, y) = self.calib_session.band_points[0];
+                y.atan2(x).to_degrees()
+            })
+            .to_radians();
+        let dir = (anchor.cos(), anchor.sin());
+        for pt in &mut self.calib_session.band_points {
+            let r = (pt.0 * pt.0 + pt.1 * pt.1).sqrt();
+            pt.0 = r * dir.0;
+            pt.1 = r * dir.1;
+        }
+        self.calib_ray_angle_deg = Some(anchor.to_degrees());
+    }
+
+    pub fn sync_curve_segments_to_session(&mut self) {
+        self.calib_session.curve_segments = match self.calib_session.pattern {
+            CalibrationPattern::Boundary => self.calib_boundary_segments.clone(),
+            CalibrationPattern::Fine => self.calib_fine_arms.clone(),
+            CalibrationPattern::Coarse => Vec::new(),
+        };
+    }
+
+    pub fn run_cv_auto_trace(&mut self) {
+        let pal = self.palette();
+        let Some((ref rect_rgba, dim)) = self.calib_rect_rgba else {
+            self.notify("Сначала выровняйте перспективу диска (Шаг 2)", pal.warning);
+            return;
+        };
+        let pattern = self.calib_session.pattern;
+        match auto_trace_pattern_curves(
+            rect_rgba,
+            dim,
+            self.calib_rectified_radius_mm,
+            &self.calib_params,
+            pattern,
+        ) {
+            Ok(res) => {
+                self.push_calib_undo();
+                match pattern {
+                    CalibrationPattern::Coarse => {
+                        self.calib_session.band_points = res.band_points_mm;
+                        self.calib_ray_angle_deg = self
+                            .calib_session
+                            .band_points
+                            .first()
+                            .map(|&(x, y)| y.atan2(x).to_degrees());
+                    }
+                    CalibrationPattern::Boundary => {
+                        self.calib_boundary_segments = res.curve_segments;
+                        self.calib_active_boundary_seg = 0;
+                        self.calib_show_predicted = false;
+                    }
+                    CalibrationPattern::Fine => {
+                        self.calib_fine_arms = res.curve_segments;
+                        self.calib_session.fine_ring_radii_mm = res.ring_radii_mm;
+                        self.calib_active_fine_arm = 0;
+                        self.calib_show_predicted = false;
+                    }
+                }
+                self.calib_status = res.note.clone();
+                self.notify(res.note, pal.success);
+            }
+            Err(e) => self.notify(e.to_string(), pal.danger),
+        }
+    }
+
+    pub fn apply_coarse_radii_to_target(&mut self) {
+        let pal = self.palette();
+        self.calib_gen_params.inner_radius_mm = self.calib_params.inner_radius_mm;
+        self.calib_gen_params.outer_radius_mm = self.calib_params.outer_radius_mm;
+        self.calib_nominal_fine_rings = fine_ring_radii_mm(&self.calib_gen_params);
+        self.calib_readback_stats =
+            compute_calibration_readback_stats(self.calib_session.pattern, &self.calib_gen_params);
+        self.calib_target_dirty = true;
+        self.notify(
+            format!(
+                "Радиусы R_in={:.4}, R_out={:.4} мм применены для следующей мишени",
+                self.calib_gen_params.inner_radius_mm, self.calib_gen_params.outer_radius_mm
+            ),
+            pal.success,
+        );
+    }
+
+    pub fn solve_calibration_stage(&mut self) {
+        let pal = self.palette();
+        self.sync_curve_segments_to_session();
+        let _ = self
+            .calib_session
+            .save(&CalibrationSession::autosave_path());
+
+        match self.calib_session.pattern {
+            CalibrationPattern::Coarse => {
+                if self.calib_session.band_points.len() < 4 {
+                    self.notify("Отметьте минимум 4 точки B1..B6 по лучу (лучше все 6)", pal.warning);
+                    return;
+                }
+                let mut radii: Vec<f64> = self
+                    .calib_session
+                    .band_points
+                    .iter()
+                    .map(|(x, y)| (x * x + y * y).sqrt())
+                    .collect();
+                radii.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                match solve_radii_from_coarse_bands(&radii, &self.calib_gen_params) {
+                    Ok(res) => {
+                        let sweep_res = if radii.len() >= 6 {
+                            if let Some((ref rect_rgba, rect_dim)) = self.calib_rect_rgba {
+                                if rect_dim >= 64 {
+                                    read_coarse_angle_sweep(
+                                        rect_rgba,
+                                        rect_dim,
+                                        self.calib_rectified_radius_mm,
+                                        &self.calib_gen_params,
+                                        &radii,
+                                        self.calib_ray_angle_deg,
+                                    )
+                                    .ok()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        if let Some(sweep) = sweep_res {
+                            self.calib_params.inner_radius_mm = sweep.inner_radius_mm;
+                            self.calib_params.outer_radius_mm = sweep.outer_radius_mm;
+                            self.calib_session.coarse_rms_mm = Some(sweep.rms_error_mm);
+                            self.calib_session.rms_mm = sweep.rms_error_mm;
+                            self.calib_last_fit = None;
+                            self.calib_status = format!(
+                                "Coarse + AngleSweep: R_in={:.4} мм, R_out={:.4} мм (секторов: {}, разброс {:.3} мм, дрейф [{:.2}°, {:.2}°, {:.2}°])",
+                                sweep.inner_radius_mm,
+                                sweep.outer_radius_mm,
+                                sweep.sector_readings,
+                                sweep.rms_error_mm,
+                                sweep.degrees_per_turn_offset[0],
+                                sweep.degrees_per_turn_offset[1],
+                                sweep.degrees_per_turn_offset[2],
+                            );
+                            self.notify("Coarse + AngleSweep радиусы точно вычислены", pal.success);
+                        } else {
+                            self.calib_params.inner_radius_mm = res.inner_radius_mm;
+                            self.calib_params.outer_radius_mm = res.outer_radius_mm;
+                            self.calib_session.coarse_rms_mm = Some(res.rms_error_mm);
+                            self.calib_session.rms_mm = res.rms_error_mm;
+                            self.calib_last_fit = None;
+                            self.calib_status = format!(
+                                "Coarse по краям B1..B6: R_in={:.4} мм, R_out={:.4} мм (RMS={:.4} мм)",
+                                res.inner_radius_mm, res.outer_radius_mm, res.rms_error_mm
+                            );
+                            self.notify("Coarse-радиусы по краям вычислены", pal.success);
+                        }
+                    }
+                    Err(e) => self.notify(e.to_string(), pal.danger),
+                }
+            }
+            CalibrationPattern::Boundary => {
+                let segs: Vec<CurveTraceSegment> = self
+                    .calib_boundary_segments
+                    .iter()
+                    .filter(|s| s.points_mm.len() >= 2)
+                    .cloned()
+                    .collect();
+                if segs.is_empty() {
+                    self.notify("Постройте хотя бы одну кривую (мин. 2 точки)", pal.warning);
+                    return;
+                }
+                // C# CalibrationBoundaryFitter parity: keep tight ±0.05 mm search box when Coarse exists!
+                let prior = self.calib_params.clone();
+                let (prior_opt, range) = if self.calib_session.coarse_rms_mm.is_some() {
+                    (Some(&prior), 0.05)
+                } else {
+                    (None, 0.35)
+                };
+                match fit_boundary_curves_with_prior(&segs, &self.calib_gen_params, prior_opt, range) {
+                    Ok(fit) => {
+                        let mut merged = self.calib_params.clone();
+                        merged.inner_radius_mm = fit.updated_params.inner_radius_mm;
+                        merged.outer_radius_mm = fit.updated_params.outer_radius_mm;
+                        self.calib_params = merged;
+                        self.calib_last_rotation_rad = fit.rotation_rad;
+                        self.calib_predicted_curves = predict_calibration_curves(
+                            &self.calib_gen_params,
+                            &self.calib_params,
+                            CalibrationPattern::Boundary,
+                            fit.rotation_rad,
+                        );
+                        self.calib_show_predicted = true;
+                        self.calib_session.boundary_rms_mm = Some(fit.rms_error_mm);
+                        self.calib_session.rms_mm = fit.rms_error_mm;
+                        let warn_suffix = if fit.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | Предупреждение: {}", fit.warnings.join("; "))
+                        };
+                        self.calib_status = format!(
+                            "Boundary: R_in={:.5}, R_out={:.5} мм, угол={:.2}°, RMS={:.4} мм{}",
+                            self.calib_params.inner_radius_mm,
+                            self.calib_params.outer_radius_mm,
+                            fit.rotation_rad.to_degrees(),
+                            fit.rms_error_mm,
+                            warn_suffix,
+                        );
+                        let has_warnings = !fit.warnings.is_empty();
+                        self.calib_last_fit = Some(fit);
+                        if has_warnings {
+                            self.notify("Граница рассчитана (есть предупреждения — проверьте статус)", pal.warning);
+                        } else {
+                            self.notify("Волновая граница откалибрована", pal.success);
+                        }
+                    }
+                    Err(e) => self.notify(e.to_string(), pal.danger),
+                }
+            }
+            CalibrationPattern::Fine => {
+                let valid_segs: Vec<CurveTraceSegment> = self
+                    .calib_fine_arms
+                    .iter()
+                    .filter(|a| a.points_mm.len() >= 2)
+                    .cloned()
+                    .collect();
+                if valid_segs.is_empty() && self.calib_session.fine_ring_radii_mm.len() < 4 {
+                    self.notify("Отметьте минимум одну кривую (>= 2 точек) или выполните Авто-разметку", pal.warning);
+                    return;
+                }
+                let prior = self.calib_params.clone();
+                let (prior_opt, range) = if self.calib_session.boundary_rms_mm.is_some()
+                    || self.calib_session.coarse_rms_mm.is_some()
+                {
+                    (Some(&prior), 0.35)
+                } else {
+                    (None, 0.8)
+                };
+                match fit_fine_curves_and_rings_with_prior(
+                    &valid_segs,
+                    &self.calib_session.fine_ring_radii_mm,
+                    &self.calib_gen_params,
+                    prior_opt,
+                    range,
+                    self.calib_fit_cubic,
+                ) {
+                    Ok(fit) => {
+                        self.calib_params = fit.updated_params.clone();
+                        self.calib_last_rotation_rad = fit.rotation_rad;
+                        self.calib_predicted_curves = predict_calibration_curves(
+                            &self.calib_gen_params,
+                            &self.calib_params,
+                            CalibrationPattern::Fine,
+                            fit.rotation_rad,
+                        );
+                        self.calib_fine_predicted_rings = predict_fine_ring_radii(
+                            &self.calib_gen_params,
+                            &self.calib_params,
+                        );
+                        self.calib_show_predicted = true;
+                        self.calib_session.fine_rms_mm = Some(fit.rms_error_mm);
+                        self.calib_session.rms_mm = fit.rms_error_mm;
+                        let warn_suffix = if fit.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | Предупреждение: {}", fit.warnings.join("; "))
+                        };
+                        self.calib_status = format!(
+                            "Fine: R_in={:.5}, c1={:.6}, c2={:.6}, c3={:.6}, RMS={:.4} мм{}",
+                            fit.updated_params.inner_radius_mm,
+                            fit.updated_params.pitch_linear,
+                            fit.updated_params.pitch_quadratic,
+                            fit.updated_params.pitch_cubic,
+                            fit.rms_error_mm,
+                            warn_suffix,
+                        );
+                        let has_warnings = !fit.warnings.is_empty();
+                        self.calib_last_fit = Some(fit);
+                        if has_warnings {
+                            self.notify("Точный расчёт выполнен (есть предупреждения — проверьте статус)", pal.warning);
+                        } else {
+                            self.notify("Точный шаг c1..c3 откалиброван", pal.success);
+                        }
+                    }
+                    Err(e) => self.notify(e.to_string(), pal.danger),
+                }
+            }
+        }
+    }
+
+    pub fn load_calibration_session_file(&mut self, ctx: &egui::Context, path: &Path) {
+        let pal = self.palette();
+        match CalibrationSession::load(path) {
+            Ok(sess) => {
+                let photo = PathBuf::from(&sess.photo_path);
+                self.calib_session = sess;
+                self.calib_gen_params = self.calib_session.parameters.clone();
+                self.calib_params = self.calib_session.parameters.clone();
+                self.calib_nominal_fine_rings = fine_ring_radii_mm(&self.calib_gen_params);
+                self.calib_target_dirty = true;
+                self.calib_snap_ray = self.calib_session.pattern == CalibrationPattern::Coarse;
+                if photo.exists() {
+                    let kept_outer = self.calib_session.outer_points.clone();
+                    let kept_hole = self.calib_session.hole_points.clone();
+                    let kept_rings = self.calib_session.fine_ring_radii_mm.clone();
+                    self.load_calibration_photo(ctx, &photo);
+                    if !kept_outer.is_empty() {
+                        self.calib_session.outer_points = kept_outer;
+                    }
+                    if !kept_hole.is_empty() {
+                        self.calib_session.hole_points = kept_hole;
+                    }
+                    if !kept_rings.is_empty() {
+                        self.calib_session.fine_ring_radii_mm = kept_rings;
+                    }
+                }
+                self.calib_boundary_segments.clear();
+                self.calib_fine_arms.clear();
+                for seg in &self.calib_session.curve_segments {
+                    if self.calib_session.pattern == CalibrationPattern::Fine {
+                        self.calib_fine_arms.push(seg.clone());
+                    } else {
+                        self.calib_boundary_segments.push(seg.clone());
+                    }
+                }
+                if self.calib_boundary_segments.is_empty() {
+                    self.calib_boundary_segments.push(CurveTraceSegment {
+                        id: 0,
+                        points_mm: Vec::new(),
+                    });
+                }
+                if self.calib_fine_arms.is_empty() {
+                    for id in 0..4 {
+                        self.calib_fine_arms.push(CurveTraceSegment {
+                            id,
+                            points_mm: Vec::new(),
+                        });
+                    }
+                }
+                self.calib_show_photo_circles = false;
+                self.calib_show_predicted = false;
+                self.has_active_calibration = true;
+                self.notify("Сессия калибровки загружена", pal.success);
+            }
+            Err(e) => self.notify(e.to_string(), pal.danger),
+        }
+    }
+
+    pub fn save_calibration_session_file(&mut self, path: &Path) {
+        let pal = self.palette();
+        self.sync_curve_segments_to_session();
+        match self.calib_session.save(path) {
+            Ok(()) => self.notify("Сессия калибровки сохранена", pal.success),
+            Err(e) => self.notify(e.to_string(), pal.danger),
+        }
+    }
+
+    pub fn save_calibration_as_preset(&mut self) -> Option<String> {
+        let pal = self.palette();
+        let name = if self.new_preset_name.trim().is_empty() {
+            timestamped_name(&format!("Пресет {}", self.calib_params.family.label()))
+        } else {
+            self.new_preset_name.trim().to_string()
+        };
+        let slug: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let id = format!(
+            "user-{}-{}",
+            slug.trim_matches('-'),
+            self.preset_store.all().len() + 1
+        );
+        let desc = if self.new_preset_desc.trim().is_empty() {
+            format!(
+                "R={:.3}..{:.3} мм | c1={:.6}, c2={:.6}, c3={:.6} | {:.1}x",
+                self.calib_params.inner_radius_mm,
+                self.calib_params.outer_radius_mm,
+                self.calib_params.pitch_linear,
+                self.calib_params.pitch_quadratic,
+                self.calib_params.pitch_cubic,
+                self.calib_burn_speed,
+            )
+        } else {
+            self.new_preset_desc.trim().to_string()
+        };
+        let mut preset = DiscPreset::from_params(id.clone(), &name, desc, &self.calib_params);
+        preset.calibrated_speed = Some(self.calib_burn_speed);
+        preset.preferred_burn_tool = Some(match self.burn_tool {
+            BurnTool::Auto => "auto".into(),
+            BurnTool::Growisofs => "growisofs".into(),
+            BurnTool::Cdrskin => "cdrskin".into(),
+            BurnTool::Xorriso => "xorriso".into(),
+        });
+        preset.burn_fifo_mb = Some(self.burn_fifo_mb);
+        preset.pass_speed_flag = Some(!matches!(
+            self.burn_speed_policy,
+            SpeedPolicy::DriveNativeNoFlag
+        ));
+        if let Some(ref media) = self.media_info {
+            if let Some(ref mid) = media.media_id {
+                preset.media_id_hints.push(mid.clone());
+            }
+        }
+        match self.preset_store.save_user_preset(preset) {
+            Ok(()) => {
+                self.last_saved_preset_id = Some(id.clone());
+                self.launcher_family = self.calib_params.family;
+                self.launcher_preset_id = id.clone();
+                self.notify(format!("Пресет «{}» сохранён", name), pal.success);
+                Some(id)
+            }
+            Err(e) => {
+                self.notify(e.to_string(), pal.danger);
+                None
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Generation, Readback, Burn & Speed Diagnostics
+    // -------------------------------------------------------------------------
+
+    pub fn start_generation(&mut self, out_path: PathBuf, is_calibration: bool) {
+        let pal = self.palette();
+        if self.active_job.is_some() {
+            self.notify("Дождитесь завершения текущей задачи", pal.warning);
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        self.active_job = Some(ActiveJob::Generating);
+        self.gen_percent = 0.0;
+        self.gen_status = "Запуск генерации...".into();
+        logging::log_info("gen", &format!("Start generation -> {}", out_path.display()));
+
+        let mut params = if is_calibration {
+            self.calib_gen_params.clone()
+        } else {
+            self.project.parameters.clone()
+        };
+        if self.max_test_sectors > 0 {
+            params.usable_sectors = self.max_test_sectors.min(params.total_sectors);
+        }
+        let data_dir = if !is_calibration && !self.project.data_directory.trim().is_empty() {
+            Some(PathBuf::from(self.project.data_directory.trim()))
+        } else {
+            None
+        };
+        let opts = GenerationOptions {
+            max_sectors: if self.max_test_sectors > 0 {
+                Some(self.max_test_sectors)
+            } else {
+                None
+            },
+            data_directory: data_dir,
+            volume_label: self.project.volume_label.clone(),
+            files_at_outer_ring: self.project.files_at_outer_ring,
+            ..Default::default()
+        };
+
+        let layers_payload: Vec<(ImageLayer, Arc<(Vec<u8>, usize, usize)>)> = if !is_calibration {
+            self.project
+                .layers
+                .iter()
+                .filter_map(|layer| {
+                    self.layer_cache
+                        .get(&layer.image_path)
+                        .map(|e| (layer.clone(), e.rgba.clone()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let pattern = self.calib_session.pattern;
+        let write_cue = self.project.write_cue;
+        let interleave = self.project.cd_interleave;
+        let tx = self.tx.clone();
+        let out_str = out_path.to_string_lossy().to_string();
+
+        if is_calibration {
+            self.calib_session.parameters = params.clone();
+            self.sync_curve_segments_to_session();
+            let sess_path = out_path.with_extension("calib.json");
+            let _ = self.calib_session.save(&sess_path);
+        } else {
+            self.project.output_path = out_str.clone();
+        }
+        self.burn_file_path = if params.family == DiscFamily::Cd && write_cue {
+            out_path.with_extension("cue").to_string_lossy().to_string()
+        } else {
+            out_str.clone()
+        };
+        self.readback_path = out_str;
+
+        thread::spawn(move || {
+            let loaded: Vec<LoadedLayer<'_>> = layers_payload
+                .iter()
+                .map(|(spec, arc)| LoadedLayer {
+                    spec,
+                    rgba: arc.0.as_slice(),
+                    width: arc.1,
+                    height: arc.2,
+                })
+                .collect();
+
+            let mut last_sent = Instant::now();
+            let mut progress_cb = |p: &disc_core::dvd::GenerationProgress| {
+                if last_sent.elapsed() >= Duration::from_millis(80) || p.percent >= 99.9 {
+                    last_sent = Instant::now();
+                    let _ = tx.send(WorkerEvent::GenProgress {
+                        percent: p.percent as f32,
+                        status: format!(
+                            "{} ({}/{} сект., {:.1} МБ/с)",
+                            p.stage, p.current_sectors, p.total_sectors, p.speed_mb_s
+                        ),
+                    });
+                }
+            };
+
+            let res: Result<String, String> = match (params.family, is_calibration) {
+                (DiscFamily::Dvd, true) => generate_dvd_calibration_iso(
+                    &out_path,
+                    pattern,
+                    &params,
+                    &opts,
+                    &cancel,
+                    &mut progress_cb,
+                )
+                .map(|sc| {
+                    format!(
+                        "Калибровочный DVD готов: {} ({} сект.)",
+                        out_path.display(),
+                        sc.fill_sectors
+                    )
+                })
+                .map_err(|e| e.to_string()),
+                (DiscFamily::Dvd, false) => generate_dvd_layers_iso(
+                    &out_path,
+                    &loaded,
+                    &params,
+                    &opts,
+                    &cancel,
+                    &mut progress_cb,
+                )
+                .map(|sc| {
+                    format!(
+                        "DVD ISO готов: {} (LBA {}..{})",
+                        out_path.display(),
+                        sc.start_lba,
+                        sc.start_lba + sc.fill_sectors
+                    )
+                })
+                .map_err(|e| e.to_string()),
+                (DiscFamily::Cd, true) => {
+                    let cue = if write_cue {
+                        Some(out_path.with_extension("cue"))
+                    } else {
+                        None
+                    };
+                    generate_cd_calibration_disc(
+                        &out_path,
+                        cue.as_deref(),
+                        pattern,
+                        &params,
+                        interleave,
+                        &cancel,
+                        &mut progress_cb,
+                    )
+                    .map(|_| format!("Калибровочный CD готов: {}", out_path.display()))
+                    .map_err(|e| e.to_string())
+                }
+                (DiscFamily::Cd, false) => {
+                    let cue = if write_cue {
+                        Some(out_path.with_extension("cue"))
+                    } else {
+                        None
+                    };
+                    generate_cd_layers_disc(
+                        &out_path,
+                        cue.as_deref(),
+                        &loaded,
+                        &params,
+                        interleave,
+                        &cancel,
+                        &mut progress_cb,
+                    )
+                    .map(|_| format!("CD аудио-трек готов: {}", out_path.display()))
+                    .map_err(|e| e.to_string())
+                }
+                (DiscFamily::BluRay, true) => {
+                    let dim = 2048usize;
+                    match render_calibration_preview(pattern, &params, dim, false) {
+                        Ok(rgba) => {
+                            let spec = ImageLayer {
+                                id: "calib-bd".into(),
+                                name: "BD Target".into(),
+                                image_path: String::new(),
+                                visible: true,
+                                opacity: 1.0,
+                                transform: ImageTransform::default(),
+                                brightness: 0.0,
+                                contrast: 1.0,
+                                dither_strength_override: Some(0.0),
+                                dither_algorithm_override: None,
+                            };
+                            let bd_layers = vec![LoadedLayer {
+                                spec: &spec,
+                                rgba: &rgba,
+                                width: dim,
+                                height: dim,
+                            }];
+                            generate_bluray_layers_iso(
+                                &out_path,
+                                &bd_layers,
+                                &params,
+                                &opts,
+                                &cancel,
+                                &mut progress_cb,
+                            )
+                            .map(|_| format!("Калибровочный BD ISO готов: {}", out_path.display()))
+                            .map_err(|e| e.to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                (DiscFamily::BluRay, false) => generate_bluray_layers_iso(
+                    &out_path,
+                    &loaded,
+                    &params,
+                    &opts,
+                    &cancel,
+                    &mut progress_cb,
+                )
+                .map(|_| format!("Blu-ray ISO готов: {}", out_path.display()))
+                .map_err(|e| e.to_string()),
+            };
+
+            let _ = tx.send(WorkerEvent::GenDone(res));
+        });
+    }
+
+    pub fn start_readback(&mut self) {
+        let pal = self.palette();
+        if self.active_job.is_some() {
+            return;
+        }
+        let path = PathBuf::from(self.readback_path.trim());
+        if !path.exists() {
+            self.notify("Файл для проверки не найден", pal.warning);
+            return;
+        }
+        self.active_job = Some(ActiveJob::Readback);
+        self.readback_status = "Декодирование секторов...".into();
+        let params = self.project.parameters.clone();
+        let deint = self.readback_deinterleave;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let dim = 520usize;
+            let res = if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("raw"))
+                .unwrap_or(false)
+            {
+                render_cd_track_readback(&path, &params, dim, 64, deint)
+                    .map(|rgba| (rgba, dim))
+                    .map_err(|e| e.to_string())
+            } else {
+                render_dvd_iso_readback(&path, None, dim, 16)
+                    .map(|rgba| (rgba, dim))
+                    .map_err(|e| e.to_string())
+            };
+            let _ = tx.send(WorkerEvent::ReadbackDone(res));
+        });
+    }
+
+    pub fn refresh_drives(&mut self) {
+        if self.active_job.is_some() {
+            return;
+        }
+        self.active_job = Some(ActiveJob::ProbingDrive);
+        let selected_idx = self.selected_drive_idx;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let drives = scan_optical_drives();
+            let media = drives
+                .get(selected_idx)
+                .or_else(|| drives.first())
+                .map(|d| probe_media_info(&d.device_path));
+            let _ = tx.send(WorkerEvent::DriveProbed { drives, media });
+        });
+    }
+
+    pub fn unmount_selected_drive(&mut self) {
+        let pal = self.palette();
+        if let Some(d) = self.drives.get(self.selected_drive_idx).cloned() {
+            match unmount_device(&d.device_path) {
+                Ok(()) => {
+                    self.notify("Диск отмонтирован", pal.success);
+                    self.refresh_drives();
+                }
+                Err(e) => self.notify(e, pal.danger),
+            }
+        }
+    }
+
+    pub fn current_burn_options(&self, family: DiscFamily) -> BurnOptions {
+        let dev = self
+            .drives
+            .get(self.selected_drive_idx)
+            .map(|d| d.device_path.to_string_lossy().to_string())
+            .unwrap_or_else(|| "/dev/sr0".into());
+        BurnOptions {
+            device: dev,
+            family,
+            speed: None,
+            speed_policy: self.burn_speed_policy,
+            tool: self.burn_tool,
+            fifo_mb: self.burn_fifo_mb,
+            allow_rewritable_overwrite: self.allow_rw_overwrite,
+            force_dvd_compat: self.force_dvd_compat,
+            eject_after: self.auto_eject,
+            dry_run: self.dry_run,
+        }
+    }
+
+    pub fn run_speed_backend_benchmark(&mut self, family: DiscFamily) {
+        let dev = self
+            .drives
+            .get(self.selected_drive_idx)
+            .map(|d| d.device_path.to_string_lossy().to_string())
+            .unwrap_or_else(|| "/dev/sr0".into());
+        let target_speed = match self.burn_speed_policy {
+            SpeedPolicy::Custom(s) | SpeedPolicy::Exact(s) => s,
+            _ => self.burn_custom_speed,
+        };
+        let path = Path::new(if self.burn_file_path.is_empty() {
+            "image.iso"
+        } else {
+            &self.burn_file_path
+        });
+        self.bench_results = benchmark_burn_backends(
+            path,
+            &dev,
+            family,
+            self.media_info.as_ref(),
+            target_speed,
+            self.allow_rw_overwrite,
+        );
+    }
+
+    pub fn stop_selected_drive_spindle(&mut self) {
+        let dev = self
+            .drives
+            .get(self.selected_drive_idx)
+            .map(|d| d.device_path.clone())
+            .unwrap_or_else(|| PathBuf::from("/dev/sr0"));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = stop_drive_spindle(&dev).map(|()| {
+                format!("Шпиндель привода {} остановлен (CDROMSTOP).", dev.display())
+            });
+            let _ = tx.send(WorkerEvent::DriveStopped(res));
+        });
+    }
+
+    pub fn start_physical_speed_probe(&mut self, family: DiscFamily) {
+        let pal = self.palette();
+        if self.active_job.is_some() {
+            self.notify("Дождитесь завершения текущей задачи", pal.warning);
+            return;
+        }
+        let dev = self
+            .drives
+            .get(self.selected_drive_idx)
+            .map(|d| d.device_path.to_string_lossy().to_string())
+            .unwrap_or_else(|| "/dev/sr0".into());
+        let target_speed = match self.burn_speed_policy {
+            SpeedPolicy::Custom(s) | SpeedPolicy::Exact(s) if s.is_finite() && s > 0.0 => s,
+            _ => self.burn_custom_speed.max(0.1),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        self.active_job = Some(ActiveJob::SpeedProbe);
+        self.burn_percent = 0;
+        self.burn_logs.clear();
+        self.burn_telemetry.clear();
+        self.speed_analysis = None;
+        self.burn_error_dialog = None;
+
+        let opts = PhysicalSpeedProbeOptions {
+            device: dev.clone(),
+            family,
+            mode: self.probe_mode,
+            target_speed,
+            fifo_mb: self.burn_fifo_mb,
+            sample_mb: 24,
+            max_seconds_per_backend: 16,
+            allow_rewritable_overwrite: self.allow_rw_overwrite,
+        };
+        logging::log_info(
+            "speed-probe",
+            &format!("Start physical speed probe ({:?}, {}x) -> {}", opts.mode, target_speed, dev),
+        );
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = run_physical_speed_probe(&opts, &cancel, |p| {
+                let _ = tx.send(WorkerEvent::BurnProgress {
+                    percent: p.percent,
+                    line: p.log_line.clone(),
+                });
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::SpeedProbeDone(res));
+        });
+    }
+
+    pub fn start_burn(&mut self, family: DiscFamily) {
+        if self.active_job.is_some() {
+            return;
+        }
+        let img_path = PathBuf::from(self.burn_file_path.trim());
+        let opts = self.current_burn_options(family);
+
+        let exec = BurnExecutor::new();
+        let cancel = exec.cancel_handle();
+        self.cancel_flag = Some(cancel);
+        self.active_job = Some(ActiveJob::Burning);
+        self.burn_percent = 0;
+        self.burn_logs.clear();
+        self.burn_telemetry.clear();
+        self.speed_analysis = None;
+        self.burn_error_dialog = None;
+        logging::log_info("burn", &format!("Start burn {} -> {}", img_path.display(), opts.device));
+
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = exec
+                .execute(&img_path, &opts, |p| {
+                    let _ = tx.send(WorkerEvent::BurnProgress {
+                        percent: p.percent,
+                        line: p.log_line.clone(),
+                    });
+                })
+                .map(|_| "Запись на диск успешно завершена!".to_string())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::BurnDone(res));
+        });
+    }
+
+    pub fn start_format_rw(&mut self, full: bool) {
+        if self.active_job.is_some() {
+            return;
+        }
+        let dev = self
+            .drives
+            .get(self.selected_drive_idx)
+            .map(|d| d.device_path.to_string_lossy().to_string())
+            .unwrap_or_else(|| "/dev/sr0".into());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        self.active_job = Some(ActiveJob::Formatting);
+        self.burn_percent = 0;
+        self.burn_logs.clear();
+        self.burn_telemetry.clear();
+        self.speed_analysis = None;
+        self.burn_error_dialog = None;
+        logging::log_info("burn", &format!("Start format RW (full={}) -> {}", full, dev));
+        let tx = self.tx.clone();
+
+        thread::spawn(move || {
+            let res = format_rw_disc(&dev, full, &cancel, |p| {
+                let _ = tx.send(WorkerEvent::BurnProgress {
+                    percent: p.percent,
+                    line: p.log_line.clone(),
+                });
+            })
+            .map(|()| {
+                if full {
+                    "Полное форматирование RW завершено".to_string()
+                } else {
+                    "Быстрое форматирование (de-icing) завершено".to_string()
+                }
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::FormatDone(res));
+        });
+    }
+
+    pub fn cancel_active_job(&mut self) {
+        let pal = self.palette();
+        if let Some(ref flag) = self.cancel_flag {
+            flag.store(true, Ordering::SeqCst);
+            self.notify("Запрос отмены отправлен...", pal.warning);
+        }
+    }
+
+    fn poll_worker(&mut self, ctx: &egui::Context) {
+        let pal = self.palette();
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                WorkerEvent::GenProgress { percent, status } => {
+                    self.gen_percent = percent;
+                    self.gen_status = status;
+                }
+                WorkerEvent::GenDone(res) => {
+                    self.active_job = None;
+                    self.cancel_flag = None;
+                    match res {
+                        Ok(msg) => {
+                            self.gen_percent = 100.0;
+                            self.gen_status = msg.clone();
+                            send_desktop_notification("Образ диска готов", &msg);
+                            self.notify(msg, pal.success);
+                        }
+                        Err(err) => {
+                            self.gen_status = format!("Ошибка: {}", err);
+                            logging::log_error("gen", &err);
+                            self.notify(err, pal.danger);
+                        }
+                    }
+                }
+                WorkerEvent::BurnProgress { percent, line } => {
+                    self.burn_percent = percent;
+                    logging::log_debug("burn", &line);
+                    if !matches!(self.active_job, Some(ActiveJob::SpeedProbe)) {
+                        if let Some(sample) = parse_burn_telemetry_line(&line) {
+                            self.burn_telemetry.push(sample);
+                            let req_spd = match self.burn_speed_policy {
+                                SpeedPolicy::Custom(s) | SpeedPolicy::Exact(s) => Some(s),
+                                SpeedPolicy::OptimalForArt => Some(4.0),
+                                _ => None,
+                            };
+                            self.speed_analysis = Some(analyze_burn_speed_profile(
+                                req_spd,
+                                &self.burn_telemetry,
+                                self.media_info.as_ref(),
+                                self.burn_tool,
+                            ));
+                        }
+                    }
+                    self.burn_logs.push(line);
+                    if self.burn_logs.len() > 800 {
+                        self.burn_logs.drain(..200);
+                    }
+                }
+                WorkerEvent::BurnDone(res) | WorkerEvent::FormatDone(res) => {
+                    self.active_job = None;
+                    self.cancel_flag = None;
+                    match res {
+                        Ok(msg) => {
+                            self.burn_percent = 100;
+                            self.burn_logs.push(msg.clone());
+                            send_desktop_notification("Оптический привод", &msg);
+                            self.notify(msg, pal.success);
+                            self.refresh_drives();
+                        }
+                        Err(err) => {
+                            if is_cancelled_err(&err) {
+                                self.burn_logs.push("ОПЕРАЦИЯ ПРЕРВАНА: привод остановлен.".into());
+                                self.notify("Операция прервана — привод остановлен", pal.warning);
+                                self.refresh_drives();
+                            } else {
+                                self.burn_logs.push(format!("ОШИБКА: {}", err));
+                                logging::log_error("burn", &err);
+                                send_desktop_notification("Ошибка записи диска", &err);
+                                self.burn_error_dialog = Some(err);
+                                self.notify("Ошибка оптической операции", pal.danger);
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::SpeedProbeDone(res) => {
+                    self.active_job = None;
+                    self.cancel_flag = None;
+                    match res {
+                        Ok(entries) => {
+                            self.burn_percent = 100;
+                            let best_summary = entries
+                                .iter()
+                                .find(|e| e.recommended)
+                                .and_then(|e| e.measured_speed_x.map(|s| format!("Лучший: {} ({:.2}x)", e.label, s)))
+                                .unwrap_or_else(|| "Физический тест скорости завершён".into());
+                            self.bench_results = entries;
+                            self.notify(best_summary, pal.success);
+                            self.refresh_drives();
+                        }
+                        Err(err) => {
+                            if is_cancelled_err(&err) {
+                                self.burn_logs.push("Тест скорости прерван — привод остановлен.".into());
+                                self.notify("Тест скорости прерван — привод остановлен", pal.warning);
+                                self.refresh_drives();
+                            } else {
+                                self.burn_logs.push(format!("ОШИБКА ТЕСТА СКОРОСТИ: {}", err));
+                                self.notify(err, pal.danger);
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::DriveStopped(res) => match res {
+                    Ok(msg) => {
+                        self.burn_logs.push(msg);
+                        self.notify("Шпиндель привода остановлен", pal.success);
+                    }
+                    Err(e) => self.notify(e, pal.warning),
+                },
+                WorkerEvent::ReadbackDone(res) => {
+                    self.active_job = None;
+                    match res {
+                        Ok((rgba, dim)) => {
+                            let img = ColorImage::from_rgba_unmultiplied([dim, dim], &rgba);
+                            self.readback_tex = Some(ctx.load_texture(
+                                "readback_preview",
+                                img,
+                                TextureOptions::LINEAR,
+                            ));
+                            self.readback_status = format!("Readback {}×{}", dim, dim);
+                            self.notify("Readback симуляция готова", pal.success);
+                        }
+                        Err(err) => {
+                            self.readback_status = format!("Ошибка: {}", err);
+                            self.notify(err, pal.danger);
+                        }
+                    }
+                }
+                WorkerEvent::DriveProbed { drives, media } => {
+                    self.active_job = None;
+                    self.drives = drives;
+                    if self.selected_drive_idx >= self.drives.len() {
+                        self.selected_drive_idx = 0;
+                    }
+                    self.media_info = media;
+                    if let Some(ref m) = self.media_info {
+                        if m.present && m.is_rewritable && !m.is_blank {
+                            self.allow_rw_overwrite = true;
+                        }
+                    }
+                    self.sync_rw_calibration_compat();
+                    if !self.calib_sectors_user_edited {
+                        self.apply_media_sectors_to_calibration(false);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_shortcuts_and_dnd(&mut self, ctx: &egui::Context) {
+        // 1. Drag & Drop files into application window
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(path) = file.path {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let path_str = path.to_string_lossy();
+                if path_str.ends_with(".calib.json") {
+                    self.load_calibration_session_file(ctx, &path);
+                    self.mode = WorkspaceMode::CalibrationWizard(CalibStage::PatternTrace);
+                } else if path_str.ends_with(".discproj.json") || ext == "json" {
+                    if matches!(self.mode, WorkspaceMode::CalibrationWizard(_)) {
+                        self.load_calibration_session_file(ctx, &path);
+                    } else {
+                        self.open_project_file(&path);
+                    }
+                } else if ["png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff"].contains(&ext.as_str()) {
+                    match self.mode {
+                        WorkspaceMode::CalibrationWizard(_) => {
+                            self.load_calibration_photo(ctx, &path);
+                            self.mode = WorkspaceMode::CalibrationWizard(CalibStage::PhotoRectify);
+                        }
+                        WorkspaceMode::Project(_) => {
+                            self.add_layer_from_path(&path);
+                        }
+                        WorkspaceMode::Launcher => {
+                            let id = self.launcher_preset_id.clone();
+                            let name = timestamped_name(self.launcher_family.label());
+                            self.start_project_with_preset(&id, &name);
+                            self.add_layer_from_path(&path);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Undo / Redo & Arrow Key Micro-Nudging
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let (undo_k, redo_k, arrow_dx, arrow_dy, shift) = ctx.input(|i| {
+            let mod_ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let shift = i.modifiers.shift;
+            let undo = mod_ctrl && !shift && i.key_pressed(egui::Key::Z);
+            let redo = (mod_ctrl && i.key_pressed(egui::Key::Y))
+                || (mod_ctrl && shift && i.key_pressed(egui::Key::Z));
+            let mut dx = 0.0_f64;
+            let mut dy = 0.0_f64;
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                dx -= 1.0;
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                dx += 1.0;
+            }
+            if i.key_pressed(egui::Key::ArrowUp) {
+                dy -= 1.0;
+            }
+            if i.key_pressed(egui::Key::ArrowDown) {
+                dy += 1.0;
+            }
+            (undo, redo, dx, dy, shift)
+        });
+
+        if undo_k {
+            match self.mode {
+                WorkspaceMode::Project(_) => self.undo_design(),
+                WorkspaceMode::CalibrationWizard(_) => self.undo_calib(),
+                WorkspaceMode::Launcher => {}
+            }
+        } else if redo_k {
+            match self.mode {
+                WorkspaceMode::Project(_) => self.redo_design(),
+                WorkspaceMode::CalibrationWizard(_) => self.redo_calib(),
+                WorkspaceMode::Launcher => {}
+            }
+        } else if arrow_dx != 0.0 || arrow_dy != 0.0 {
+            let mult = if shift { 5.0 } else { 1.0 };
+            match self.mode {
+                WorkspaceMode::Project(ProjectStage::Design) => {
+                    if let Some(idx) = self.selected_layer_index() {
+                        self.push_design_undo();
+                        self.project.layers[idx].transform.offset_x_mm += arrow_dx * 0.25 * mult;
+                        self.project.layers[idx].transform.offset_y_mm += arrow_dy * 0.25 * mult;
+                        self.mark_preview_dirty();
+                    }
+                }
+                WorkspaceMode::CalibrationWizard(CalibStage::PhotoRectify) => {
+                    if let Some((g, idx)) = self.calib_photo_canvas.selected_idx {
+                        self.push_calib_undo();
+                        let list = if g == 0 {
+                            &mut self.calib_session.outer_points
+                        } else {
+                            &mut self.calib_session.hole_points
+                        };
+                        if let Some(pt) = list.get_mut(idx) {
+                            pt.0 += arrow_dx * mult;
+                            pt.1 += arrow_dy * mult;
+                            self.calib_show_photo_circles = false;
+                        }
+                    }
+                }
+                WorkspaceMode::CalibrationWizard(CalibStage::PatternTrace) => {
+                    if let Some((si, pi)) = self.calib_rect_canvas.selected_idx {
+                        self.push_calib_undo();
+                        match self.calib_session.pattern {
+                            CalibrationPattern::Coarse => {
+                                if let Some(pt) = self.calib_session.band_points.get_mut(pi) {
+                                    pt.0 += arrow_dx * 0.05 * mult;
+                                    pt.1 += arrow_dy * 0.05 * mult;
+                                }
+                            }
+                            CalibrationPattern::Boundary => {
+                                if let Some(seg) = self.calib_boundary_segments.get_mut(si) {
+                                    if let Some(pt) = seg.points_mm.get_mut(pi) {
+                                        pt.0 += arrow_dx * 0.05 * mult;
+                                        pt.1 += arrow_dy * 0.05 * mult;
+                                    }
+                                }
+                            }
+                            CalibrationPattern::Fine => {
+                                if let Some(seg) = self.calib_fine_arms.get_mut(si) {
+                                    if let Some(pt) = seg.points_mm.get_mut(pi) {
+                                        pt.0 += arrow_dx * 0.05 * mult;
+                                        pt.1 += arrow_dy * 0.05 * mult;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn ui_frame(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.in_continuous_edit = false;
+        }
+        self.poll_worker(ctx);
+        self.handle_shortcuts_and_dnd(ctx);
+
+        if matches!(self.mode, WorkspaceMode::Project(_)) {
+            self.sync_layer_textures(ctx);
+            self.pump_design_preview(ctx);
+        } else if matches!(self.mode, WorkspaceMode::CalibrationWizard(_)) {
+            self.refresh_calibration_target_preview(ctx);
+        }
+
+        if self.active_job.is_some() || self.preview_rendering {
+            ctx.request_repaint_after(Duration::from_millis(45));
+        }
+
+        let pal = self.palette();
+
+        // Top Session Tabs & Navigation Bar (wraps gracefully on narrow screens < 980px!)
+        let is_narrow_hdr = ctx.available_rect().width() < 980.0;
+        let top_panel = egui::TopBottomPanel::top("header_bar");
+        let top_panel = if is_narrow_hdr {
+            top_panel.min_height(42.0)
+        } else {
+            top_panel.exact_height(44.0)
+        };
+        top_panel.show(ctx, |ui| {
+            let draw_hdr_contents = |ui: &mut egui::Ui, app: &mut StudioApp| {
+                    let (logo_r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    paint_icon(ui.painter(), logo_r, AppIcon::Disc, pal.accent);
+                    ui.label(
+                        egui::RichText::new("DiscImageStudio")
+                            .size(15.0)
+                            .strong()
+                            .color(pal.accent),
+                    );
+                    ui.separator();
+
+                    let in_launcher = matches!(app.mode, WorkspaceMode::Launcher);
+                    if ui
+                        .selectable_label(in_launcher, "Главная")
+                        .on_hover_text("Стартовый экран: создать проект, калибровку или выбрать недавний")
+                        .clicked()
+                    {
+                        app.mode = WorkspaceMode::Launcher;
+                    }
+
+                    if app.has_active_project {
+                        let in_proj = matches!(app.mode, WorkspaceMode::Project(_));
+                        let proj_label = format!("Проект: {}", app.project.name);
+                        if ui
+                            .selectable_label(in_proj, proj_label)
+                            .on_hover_text("Вернуться в открытый проект")
+                            .clicked()
+                        {
+                            app.mode = WorkspaceMode::Project(ProjectStage::Design);
+                        }
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Закрыть вкладку проекта")
+                            .clicked()
+                        {
+                            app.has_active_project = false;
+                            if in_proj {
+                                app.mode = WorkspaceMode::Launcher;
+                            }
+                        }
+                    }
+
+                    if app.has_active_calibration {
+                        let in_cal = matches!(app.mode, WorkspaceMode::CalibrationWizard(_));
+                        if ui
+                            .selectable_label(in_cal, "Калибровка")
+                            .on_hover_text("Вернуться в мастер калибровки")
+                            .clicked()
+                        {
+                            app.mode = WorkspaceMode::CalibrationWizard(CalibStage::PhotoRectify);
+                        }
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Закрыть вкладку калибровки")
+                            .clicked()
+                        {
+                            app.has_active_calibration = false;
+                            if in_cal {
+                                app.mode = WorkspaceMode::Launcher;
+                            }
+                        }
+                    }
+
+                    match app.mode {
+                        WorkspaceMode::Project(stage) => {
+                            ui.separator();
+                            for st in ProjectStage::ALL {
+                                if ui.selectable_label(stage == st, st.label_ru()).clicked() {
+                                    app.mode = WorkspaceMode::Project(st);
+                                }
+                            }
+                        }
+                        WorkspaceMode::CalibrationWizard(stage) => {
+                            ui.separator();
+                            for st in CalibStage::ALL {
+                                if ui.selectable_label(stage == st, st.label_ru()).clicked() {
+                                    app.mode = WorkspaceMode::CalibrationWizard(st);
+                                }
+                            }
+                        }
+                        WorkspaceMode::Launcher => {}
+                    }
+
+                    let draw_right = |ui: &mut egui::Ui, app: &mut StudioApp| {
+                        if icon_button(ui, AppIcon::Settings, "Настройки")
+                            .on_hover_text("Темы оформления, параметры холста, авто-выброс и журнал логов")
+                            .clicked()
+                        {
+                            app.show_settings_modal = !app.show_settings_modal;
+                        }
+                        if icon_button(ui, AppIcon::Presets, "Пресеты")
+                            .on_hover_text("Просмотр всех пресетов и их параметров")
+                            .clicked()
+                        {
+                            app.show_presets_modal = !app.show_presets_modal;
+                        }
+                        if matches!(app.mode, WorkspaceMode::Project(_)) {
+                            if icon_button(ui, AppIcon::Save, "")
+                                .on_hover_text("Сохранить проект (.discproj.json)")
+                                .clicked()
+                            {
+                                if let Some(p) = app.project_path.clone() {
+                                    app.save_project_file(&p);
+                                } else if let Some(p) =
+                                    crate::dialogs::pick_project_save("project.discproj.json")
+                                {
+                                    app.save_project_file(&p);
+                                }
+                            }
+                            if icon_button(ui, AppIcon::FolderOpen, "")
+                                .on_hover_text("Открыть проект (.discproj.json)")
+                                .clicked()
+                            {
+                                if let Some(p) = crate::dialogs::pick_project_open() {
+                                    app.open_project_file(&p);
+                                }
+                            }
+                        }
+
+                        if let Some(ref job) = app.active_job {
+                            let label = match job {
+                                ActiveJob::Generating => format!("Генерация {:.0}%", app.gen_percent),
+                                ActiveJob::Burning => format!("Запись {}%", app.burn_percent),
+                                ActiveJob::Formatting => format!("Формат RW {}%", app.burn_percent),
+                                ActiveJob::SpeedProbe => format!("Тест скорости {}%", app.burn_percent),
+                                ActiveJob::Readback => "Readback...".into(),
+                                ActiveJob::ProbingDrive => "Опрос привода...".into(),
+                            };
+                            if app.cancel_flag.is_some()
+                                && icon_button(ui, AppIcon::Close, "")
+                                    .on_hover_text("Отменить текущую операцию")
+                                    .clicked()
+                            {
+                                app.cancel_active_job();
+                            }
+                            badge(ui, &label, pal.warning);
+                        }
+                    };
+
+                    if is_narrow_hdr {
+                        draw_right(ui, app);
+                    } else {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            draw_right(ui, app);
+                        });
+                    }
+            };
+
+            if is_narrow_hdr {
+                ui.horizontal_wrapped(|ui| draw_hdr_contents(ui, self));
+            } else {
+                ui.horizontal_centered(|ui| draw_hdr_contents(ui, self));
+            }
+        });
+
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(25.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let info_text = match self.mode {
+                        WorkspaceMode::Launcher => format!(
+                            "Тема: {} • Пресетов: {}",
+                            self.settings.theme.label_ru(),
+                            self.preset_store.all().len()
+                        ),
+                        WorkspaceMode::Project(_) => format!(
+                            "{} ({}) • Пресет: {} • R={:.3}..{:.3} мм",
+                            self.project.name,
+                            self.project.parameters.family.label(),
+                            self.active_preset_name(),
+                            self.project.parameters.inner_radius_mm,
+                            self.project.parameters.outer_radius_mm,
+                        ),
+                        WorkspaceMode::CalibrationWizard(_) => format!(
+                            "Калибровка: {} • R={:.4}..{:.4} мм • c1={:.6}",
+                            self.calib_params.family.label(),
+                            self.calib_params.inner_radius_mm,
+                            self.calib_params.outer_radius_mm,
+                            self.calib_params.pitch_linear,
+                        ),
+                    };
+                    ui.label(egui::RichText::new(info_text).size(11.5).color(pal.text_muted));
+
+                    if let Some((msg, col, ts)) = &self.toast {
+                        if ts.elapsed() < Duration::from_secs(6) {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(egui::RichText::new(msg).size(11.5).strong().color(*col));
+                                },
+                            );
+                        }
+                    }
+                });
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.mode {
+            WorkspaceMode::Launcher => views::home::show(self, ui),
+            WorkspaceMode::Project(ProjectStage::Design) => views::design::show(self, ui),
+            WorkspaceMode::Project(ProjectStage::Generate) => views::preview::show(self, ui),
+            WorkspaceMode::Project(ProjectStage::Burn) => {
+                views::burn::show(self, ui, self.project.parameters.family)
+            }
+            WorkspaceMode::CalibrationWizard(_) => views::calibration::show(self, ctx, ui),
+        });
+
+        if self.show_new_project_modal {
+            views::home::show_new_project_modal(self, ctx);
+        }
+        if self.show_new_calib_modal {
+            views::home::show_new_calib_modal(self, ctx);
+        }
+        if self.show_settings_modal {
+            views::settings::show_window(self, ctx);
+        }
+        if self.show_logs_modal {
+            views::settings::show_logs_window(self, ctx);
+        }
+        if self.show_presets_modal {
+            views::presets::show_window(self, ctx);
+        }
+
+        if let Some(err_text) = self.burn_error_dialog.clone() {
+            egui::Window::new("Ошибка оптического привода")
+                .collapsible(false)
+                .resizable(true)
+                .default_width(540.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                        ui.label(egui::RichText::new(&err_text).color(pal.danger));
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if icon_button(ui, AppIcon::Copy, "Скопировать отчёт")
+                            .on_hover_text("Скопировать ошибку и последние строки лога в буфер обмена")
+                            .clicked()
+                        {
+                            let tail = logging::read_recent_logs(40).join("\n");
+                            ctx.copy_text(format!("{}\n\n--- LOG ---\n{}", err_text, tail));
+                            self.notify("Отчёт об ошибке скопирован", pal.success);
+                        }
+                        if icon_button(ui, AppIcon::Terminal, "Журнал логов")
+                            .on_hover_text("Открыть системный журнал приложения")
+                            .clicked()
+                        {
+                            self.show_logs_modal = true;
+                        }
+                        if ui.button("Закрыть").clicked() {
+                            self.burn_error_dialog = None;
+                        }
+                    });
+                });
+        }
+    }
+}
+
+impl eframe::App for StudioApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ui_frame(ctx);
+    }
+}
+
+fn is_cancelled_err(err: &str) -> bool {
+    let cancel_msg = disc_core::DiscError::Cancelled.to_string();
+    err == cancel_msg
+        || err.to_ascii_lowercase().contains("cancelled by user")
+        || err.contains("отменена пользователем")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemePreset;
+
+    fn run_frame(ctx: &egui::Context, app: &mut StudioApp, w: f32, h: f32) -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, h),
+            )),
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| app.ui_frame(ctx))
+    }
+
+    #[test]
+    fn test_headless_ui_modes_modals_tabs_and_undo() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx.clone(), false);
+
+        // 1. Minimalist Launcher + New Project Modal + New Calib Modal
+        let _ = run_frame(&ctx, &mut app, 1240.0, 780.0);
+        app.open_new_project_modal();
+        let _ = run_frame(&ctx, &mut app, 1240.0, 780.0);
+        app.show_new_project_modal = false;
+        app.open_new_calib_modal();
+        let _ = run_frame(&ctx, &mut app, 1240.0, 780.0);
+        app.show_new_calib_modal = false;
+
+        // 2. Start Project -> switch back to Launcher -> return cleanly via active session tab
+        app.start_project_with_preset("dvd-5-120mm", "Тест 2026-11-27");
+        assert!(app.has_active_project);
+        app.mode = WorkspaceMode::Launcher;
+        let _ = run_frame(&ctx, &mut app, 1240.0, 780.0);
+        app.mode = WorkspaceMode::Project(ProjectStage::Design);
+
+        let rgba = vec![255u8, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 0];
+        app.layer_cache.insert(
+            "mem://layer1.png".into(),
+            LayerCacheEntry {
+                rgba: Arc::new((rgba.clone(), 2, 2)),
+                preview_tex: None,
+                invert_cached: false,
+            },
+        );
+        app.push_design_undo();
+        app.project.layers.push(ImageLayer {
+            id: "l1".into(),
+            name: "Layer1.png".into(),
+            image_path: "mem://layer1.png".into(),
+            visible: true,
+            opacity: 1.0,
+            transform: ImageTransform::default(),
+            brightness: 0.0,
+            contrast: 1.0,
+            dither_strength_override: None,
+            dither_algorithm_override: None,
+        });
+        app.selected_layer_id = Some("l1".into());
+        assert_eq!(app.project.layers.len(), 1);
+        app.undo_design();
+        assert_eq!(app.project.layers.len(), 0);
+        app.redo_design();
+        assert_eq!(app.project.layers.len(), 1);
+
+        for (w, h) in [(1240.0, 780.0), (880.0, 700.0), (640.0, 560.0)] {
+            let _ = run_frame(&ctx, &mut app, w, h);
+        }
+
+        // 3. Modals (Settings, Presets, Logs) & Burn/Generate stages
+        app.show_settings_modal = true;
+        app.show_presets_modal = true;
+        app.show_logs_modal = true;
+        app.settings.theme = ThemePreset::Nord;
+        let _ = run_frame(&ctx, &mut app, 1240.0, 780.0);
+        app.show_settings_modal = false;
+        app.show_presets_modal = false;
+        app.show_logs_modal = false;
+
+        app.mode = WorkspaceMode::Project(ProjectStage::Generate);
+        let _ = run_frame(&ctx, &mut app, 1100.0, 760.0);
+        app.mode = WorkspaceMode::Project(ProjectStage::Burn);
+        app.run_speed_backend_benchmark(DiscFamily::Dvd);
+        let _ = run_frame(&ctx, &mut app, 1100.0, 760.0);
+
+        // 4. Calibration Wizard across all 4 steps, narrow/wide widths, and 3 patterns
+        app.enter_calibration_wizard(Some("dvd-5-120mm"));
+        assert!(app.has_active_calibration);
+        let _ = run_frame(&ctx, &mut app, 1200.0, 780.0);
+        app.mode = WorkspaceMode::CalibrationWizard(CalibStage::PhotoRectify);
+        let _ = run_frame(&ctx, &mut app, 1200.0, 780.0);
+        let _ = run_frame(&ctx, &mut app, 640.0, 620.0);
+        for pat in CalibrationPattern::ALL {
+            app.calib_session.pattern = pat;
+            app.mode = WorkspaceMode::CalibrationWizard(CalibStage::PatternTrace);
+            let _ = run_frame(&ctx, &mut app, 1200.0, 780.0);
+            let _ = run_frame(&ctx, &mut app, 640.0, 620.0);
+        }
+        app.mode = WorkspaceMode::CalibrationWizard(CalibStage::SavePreset);
+        let _ = run_frame(&ctx, &mut app, 1200.0, 780.0);
+
+        // Verify valid ToneProfile bounds pass validate()
+        assert!(app.project.parameters.validate().is_ok());
+    }
+
+    #[test]
+    fn test_promote_legacy_single_image_project_into_layer() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx, false);
+        app.project.layers.clear();
+        app.project.image_path = "/tmp/cover.png".into();
+        app.project.parameters.transform.scale = 1.4;
+        app.promote_legacy_image_if_needed();
+        assert_eq!(app.project.layers.len(), 1);
+        assert_eq!(app.project.layers[0].name, "cover.png");
+        assert!((app.project.layers[0].transform.scale - 1.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_worker_cancellation_does_not_open_error_dialog() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx.clone(), false);
+        let cancelled = disc_core::DiscError::Cancelled.to_string();
+
+        app.tx.send(WorkerEvent::BurnDone(Err(cancelled.clone()))).unwrap();
+        app.poll_worker(&ctx);
+        assert!(app.burn_error_dialog.is_none());
+
+        app.tx.send(WorkerEvent::FormatDone(Err(cancelled.clone()))).unwrap();
+        app.poll_worker(&ctx);
+        assert!(app.burn_error_dialog.is_none());
+
+        app.tx.send(WorkerEvent::SpeedProbeDone(Err(cancelled))).unwrap();
+        app.poll_worker(&ctx);
+        assert!(app.burn_error_dialog.is_none());
+    }
+
+    #[test]
+    fn test_preset_sub1x_roundtrip_preserves_exact_speed() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx.clone(), false);
+        let mut preset = disc_core::DiscPreset::from_params(
+            "test-sub1x",
+            "Sub1x DVD",
+            "0.7x calibrated",
+            &disc_core::DiscParameters::default_dvd(),
+        );
+        preset.calibrated_speed = Some(0.7);
+        preset.preferred_burn_tool = Some("growisofs".into());
+        preset.pass_speed_flag = Some(true);
+
+        app.apply_preset_burn_hints(&preset);
+        assert_eq!(app.burn_speed_policy, SpeedPolicy::Exact(0.7));
+        assert!((app.burn_custom_speed - 0.7).abs() < 1e-6);
+        assert!((app.calib_burn_speed - 0.7).abs() < 1e-6);
+        assert_eq!(app.burn_tool, BurnTool::Growisofs);
+
+        // Save back through user preset store in temp path isn't needed for verifying policy mapping in save_burn_hints:
+        app.project.preset_id = "dvd-5-120mm".into();
+        let spd = match app.burn_speed_policy {
+            SpeedPolicy::Exact(v) => v,
+            _ => panic!("Expected Exact(0.7)"),
+        };
+        assert!((spd - 0.7).abs() < 1e-6);
+
+        // Telemetry @0.7x when user explicitly chose Exact(0.7) must NOT flag throttled=true
+        app.active_job = Some(ActiveJob::Burning);
+        app.tx
+            .send(WorkerEvent::BurnProgress {
+                percent: 10,
+                line: "  8126464/4700372992 ( 0.2%) @0.7x, remaining 10:00 RBU 100.0% UBU 99.0%".into(),
+            })
+            .unwrap();
+        app.poll_worker(&ctx);
+        let rep = app.speed_analysis.as_ref().expect("speed analysis populated");
+        assert!(!rep.throttled, "Exact(0.7) running at @0.7x must not report throttled");
+    }
+
+    #[test]
+    fn test_rw_drive_probe_switches_dvd_calibration_to_write_safe_strong() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx.clone(), false);
+        assert_eq!(app.calib_gen_params.family, DiscFamily::Dvd);
+        assert_eq!(
+            app.calib_gen_params.dvd_read_compatibility,
+            disc_core::DvdReadCompatibilityMode::WriteSafeLight
+        );
+
+        let rw_media = disc_burn::MediaInfo {
+            present: true,
+            is_rewritable: true,
+            is_blank: false,
+            media_type: "DVD+RW".into(),
+            ..Default::default()
+        };
+
+        // 1. Non-RW disc must NOT switch away from WriteSafeLight
+        let rom_media = disc_burn::MediaInfo {
+            present: true,
+            is_rewritable: false,
+            is_blank: true,
+            media_type: "DVD+R".into(),
+            ..Default::default()
+        };
+        app.tx
+            .send(WorkerEvent::DriveProbed {
+                drives: Vec::new(),
+                media: Some(rom_media),
+            })
+            .unwrap();
+        app.poll_worker(&ctx);
+        assert_eq!(
+            app.calib_gen_params.dvd_read_compatibility,
+            disc_core::DvdReadCompatibilityMode::WriteSafeLight
+        );
+
+        // 2. WriteSafeLight -> WriteSafeStrong on RW disc probe
+        app.tx
+            .send(WorkerEvent::DriveProbed {
+                drives: Vec::new(),
+                media: Some(rw_media.clone()),
+            })
+            .unwrap();
+        app.poll_worker(&ctx);
+        assert!(app.allow_rw_overwrite);
+        assert_eq!(
+            app.calib_gen_params.dvd_read_compatibility,
+            disc_core::DvdReadCompatibilityMode::WriteSafeStrong
+        );
+        assert_eq!(
+            app.calib_params.dvd_read_compatibility,
+            disc_core::DvdReadCompatibilityMode::WriteSafeStrong
+        );
+
+        // 3. Off -> WriteSafeStrong via enter_calibration_wizard when RW already in drive
+        app.calib_gen_params.dvd_read_compatibility = disc_core::DvdReadCompatibilityMode::Off;
+        app.calib_params.dvd_read_compatibility = disc_core::DvdReadCompatibilityMode::Off;
+        app.enter_calibration_wizard(None);
+        assert_eq!(
+            app.calib_gen_params.dvd_read_compatibility,
+            disc_core::DvdReadCompatibilityMode::WriteSafeStrong
+        );
+
+        // 4. Custom/manual modes (e.g. WriteSafeZone or user-chosen WriteSafeLight) are preserved on DriveProbed
+        app.calib_gen_params.dvd_read_compatibility =
+            disc_core::DvdReadCompatibilityMode::WriteSafeZone;
+        app.sync_rw_calibration_compat();
+        assert_eq!(
+            app.calib_gen_params.dvd_read_compatibility,
+            disc_core::DvdReadCompatibilityMode::WriteSafeZone
+        );
+
+        app.calib_gen_params.dvd_read_compatibility =
+            disc_core::DvdReadCompatibilityMode::WriteSafeLight;
+        app.calib_dvd_compat_user_chosen = true;
+        app.tx
+            .send(WorkerEvent::DriveProbed {
+                drives: Vec::new(),
+                media: Some(rw_media.clone()),
+            })
+            .unwrap();
+        app.poll_worker(&ctx);
+        assert_eq!(
+            app.calib_gen_params.dvd_read_compatibility,
+            disc_core::DvdReadCompatibilityMode::WriteSafeLight
+        );
+
+        // 5. Non-DVD families are untouched
+        app.calib_dvd_compat_user_chosen = false;
+        app.calib_gen_params = disc_core::DiscParameters::default_cd();
+        app.calib_gen_params.dvd_read_compatibility = disc_core::DvdReadCompatibilityMode::Off;
+        app.sync_rw_calibration_compat();
+        assert_eq!(
+            app.calib_gen_params.dvd_read_compatibility,
+            disc_core::DvdReadCompatibilityMode::Off
+        );
+    }
+
+    #[test]
+    fn test_calibration_filename_and_media_total_sectors() {
+        assert_eq!(
+            views::calibration::calibration_target_filename(
+                "Verbatim RW 2026-11-28",
+                DiscFamily::Dvd,
+                CalibrationPattern::Coarse
+            ),
+            "Verbatim_RW_2026-11-28_coarse.iso"
+        );
+        assert_eq!(
+            views::calibration::calibration_target_filename(
+                "My/CD:Test",
+                DiscFamily::Cd,
+                CalibrationPattern::Fine
+            ),
+            "My_CD_Test_fine.wav"
+        );
+        assert_eq!(
+            views::calibration::calibration_target_filename(
+                "   ",
+                DiscFamily::BluRay,
+                CalibrationPattern::Boundary
+            ),
+            "calibration_bd_boundary.iso"
+        );
+
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx.clone(), false);
+        assert!(!app.calib_sectors_user_edited);
+
+        let custom_dvd = disc_burn::MediaInfo {
+            present: true,
+            media_type: "DVD-R".into(),
+            total_sectors: 2_297_888,
+            capacity_bytes: 2_297_888 * 2048,
+            ..Default::default()
+        };
+        app.tx
+            .send(WorkerEvent::DriveProbed {
+                drives: Vec::new(),
+                media: Some(custom_dvd),
+            })
+            .unwrap();
+        app.poll_worker(&ctx);
+        assert_eq!(app.calib_gen_params.total_sectors, 2_297_888);
+        assert_eq!(app.calib_gen_params.usable_sectors, 2_297_888);
+        assert_eq!(app.calib_params.total_sectors, 2_297_888);
+
+        // User edit is respected by background probes until forced
+        app.calib_sectors_user_edited = true;
+        app.calib_gen_params.total_sectors = 2_000_000;
+        let other_dvd = disc_burn::MediaInfo {
+            present: true,
+            media_type: "DVD+RW".into(),
+            total_sectors: 2_295_104,
+            ..Default::default()
+        };
+        app.tx
+            .send(WorkerEvent::DriveProbed {
+                drives: Vec::new(),
+                media: Some(other_dvd),
+            })
+            .unwrap();
+        app.poll_worker(&ctx);
+        assert_eq!(app.calib_gen_params.total_sectors, 2_000_000);
+        assert!(app.apply_media_sectors_to_calibration(true));
+        assert_eq!(app.calib_gen_params.total_sectors, 2_295_104);
+
+        // Paired .calib.json session save & load restores parameters and Fine rings
+        let dir = std::env::temp_dir().join(format!("dis_gui_calib_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sess_path = dir.join("test_fine.calib.json");
+        app.calib_session.pattern = CalibrationPattern::Fine;
+        app.calib_session.fine_ring_radii_mm = vec![25.5, 29.5, 33.5, 37.5];
+        app.calib_gen_params.total_sectors = 2_297_888;
+        app.calib_gen_params.usable_sectors = 2_297_888;
+        app.calib_gen_params.dvd_read_compatibility =
+            disc_core::DvdReadCompatibilityMode::WriteSafeStrong;
+        app.calib_session.parameters = app.calib_gen_params.clone();
+        app.save_calibration_session_file(&sess_path);
+
+        // Mutate state then reload session
+        app.calib_gen_params = disc_core::DiscParameters::default_cd();
+        app.calib_session = disc_core::solver::CalibrationSession::default();
+        app.load_calibration_session_file(&ctx, &sess_path);
+        assert_eq!(app.calib_session.pattern, CalibrationPattern::Fine);
+        assert_eq!(app.calib_gen_params.family, DiscFamily::Dvd);
+        assert_eq!(app.calib_gen_params.total_sectors, 2_297_888);
+        assert_eq!(
+            app.calib_gen_params.dvd_read_compatibility,
+            disc_core::DvdReadCompatibilityMode::WriteSafeStrong
+        );
+        assert_eq!(
+            app.calib_session.fine_ring_radii_mm,
+            vec![25.5, 29.5, 33.5, 37.5]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

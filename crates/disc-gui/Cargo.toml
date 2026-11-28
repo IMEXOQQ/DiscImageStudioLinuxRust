@@ -1,0 +1,19 @@
+[package]
+name = "disc-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "disc-image-studio"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+disc-burn = { path = "../disc-burn" }
+disc-core = { path = "../disc-core" }
+eframe.workspace = true
+image.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true

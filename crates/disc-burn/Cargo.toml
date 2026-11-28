@@ -1,0 +1,12 @@
+[package]
+name = "disc-burn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+disc-core = { path = "../disc-core" }
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "disc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "disc-studio"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+disc-burn = { path = "../disc-burn" }
+disc-core = { path = "../disc-core" }
+image.workspace = true
+serde_json.workspace = true
