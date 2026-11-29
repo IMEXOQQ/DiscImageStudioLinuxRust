@@ -1,9 +1,44 @@
+# Build & packaging artifacts
 /target/
+/dist/
+**/*.AppImage
+**/*.rs.bk
+
+# Generated disc images & sidecars
 **/*.iso
 **/*.iso.json
 **/*.wav
 **/*.cue
+**/*.raw
+**/*.bin
+**/*.img
+
+# Calibration, projects, logs & user state
+**/*.calib.json
+**/*.discproj.json
+**/user_presets.json
+**/autosave_calibration.json
+**/*.log
+/logs/
+
+# Calibration photos & rendered artwork (keep repository icon)
 **/*.ppm
 **/*.png
+**/*.jpg
+**/*.jpeg
+**/*.webp
+**/*.bmp
+**/*.tif
+**/*.tiff
 !assets/disc-image-studio.png
-**/*.rs.bk
+
+# Editor / OS clutter
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+*.bak
+*~
+.DS_Store
+Thumbs.db
