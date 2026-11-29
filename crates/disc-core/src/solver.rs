@@ -2351,6 +2351,12 @@ pub fn fit_fine_curves_and_rings_with_prior(
     let has_arms = arms.iter().any(|s| s.points_mm.len() >= 2);
     if !has_arms {
         if let Some(rf) = ring_prior {
+            // Rings constrain radii only: without cross arms the pitch coefficients are
+            // unobservable, so a rings-only result must never look like a full Fine pass.
+            let mut warnings = rf.warnings;
+            warnings.push(
+                "Уточнены только R_in/R_out по кольцам: лучи креста не найдены, c1..c3 НЕ калибровались и сохранены из prior.".into(),
+            );
             return Ok(CurveFitResult {
                 succeeded: true,
                 updated_params: rf.updated_params.clone(),
@@ -2363,7 +2369,7 @@ pub fn fit_fine_curves_and_rings_with_prior(
                     CalibrationPattern::Fine,
                     0.0,
                 ),
-                warnings: rf.warnings,
+                warnings,
             });
         }
     }
