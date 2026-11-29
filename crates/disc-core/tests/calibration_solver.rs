@@ -804,3 +804,140 @@ fn test_fine_full_capacity_cubic_pitch_and_boundary_prior_preservation() {
     assert!(!sampler.sample_xy(1.1, 56.0)); // narrower near R_out (0.85 mm half-width) is already light
     assert!(sampler.sample_xy(0.7, 56.0));
 }
+
+/// C#-parity winding convention pin: for EVERY family the writer must sample the pattern
+/// at +theta_track in Y-down sample space (DVD reaches it via the extra `-y_mm` flip in
+/// `generate_*`, CD/BD sample `*_to_xy` output directly). A mirrored family makes physical
+/// Boundary/Fine calibration unsolvable while self-consistent synthetic tests stay green.
+#[test]
+fn test_writer_sample_space_winding_matches_csharp_for_all_families() {
+    use disc_core::params::DVD_CHANNEL_BITS_PER_SECTOR;
+
+    let normalize = |a: f64| a.sin().atan2(a.cos());
+
+    // DVD: writer path is `dvd_channel_to_xy` followed by `y_mm = -y_raw` (dvd.rs).
+    let dvd = DiscParameters::default_dvd();
+    let geom = DiscGeometry::new(&dvd).unwrap();
+    let total_ch = f64::from(dvd.total_sectors) * DVD_CHANNEL_BITS_PER_SECTOR as f64;
+    for frac in [0.1, 0.5, 0.9] {
+        let ch = (frac * total_ch) as u64;
+        let (x, y_raw) = geom.dvd_channel_to_xy(ch, dvd.channel_bit_nm);
+        let y = -y_raw;
+        let arc_mm = (ch as f64) * dvd.channel_bit_nm * 1e-6;
+        let (_, theta_track) = geom.at_arc_length(arc_mm);
+        let err = normalize(y.atan2(x) - theta_track - geom.start_angle_rad);
+        assert!(
+            err.abs() < 1e-9,
+            "DVD sample-space winding must be +theta (C# parity): frac={frac} err={err}"
+        );
+    }
+
+    // CD: writer samples `cd_byte_to_xy` output directly (no y-flip), one byte -> one position.
+    let cd = DiscParameters::default_cd();
+    let geom = DiscGeometry::new(&cd).unwrap();
+    let total_bytes = f64::from(cd.total_sectors) * disc_core::params::CD_SECTOR_BYTES as f64;
+    for frac in [0.1, 0.5, 0.9] {
+        let byte = (frac * total_bytes) as u64;
+        let (x, y) = geom.cd_byte_to_xy(byte, cd.total_sectors);
+        let (_, theta_track) = geom.at_progress(byte as f64 / total_bytes);
+        let err = normalize(y.atan2(x) - theta_track - geom.start_angle_rad);
+        assert!(
+            err.abs() < 1e-9,
+            "CD sample-space winding must be +theta (C# parity): frac={frac} err={err}"
+        );
+    }
+
+    // Blu-ray: writer samples `bd_sector_to_xy` output directly (no y-flip).
+    let bd = DiscParameters::default_bluray();
+    let geom = DiscGeometry::new(&bd).unwrap();
+    for frac in [0.1, 0.5, 0.9] {
+        let sector_pos = frac * f64::from(bd.total_sectors);
+        let (x, y) = geom.bd_sector_to_xy(sector_pos, bd.total_sectors);
+        let (_, theta_track) = geom.at_progress(sector_pos / f64::from(bd.total_sectors));
+        let err = normalize(y.atan2(x) - theta_track - geom.start_angle_rad);
+        assert!(
+            err.abs() < 1e-9,
+            "BD sample-space winding must be +theta (C# parity): frac={frac} err={err}"
+        );
+    }
+}
+
+/// Solver phase convention pin against an INDEPENDENT physical photo model.
+/// The synthetic observed points are built from the hard-coded C# formula
+/// (`phase = +actual.AngleAtRadius - source.Angle + boundary profile`, arms at
+/// -90deg/+90deg, Y-down) rather than through this crate's own sign helpers, so a
+/// flipped family sign in `spiral_angle_sign`/`evaluate_curve_phase_at_radius`
+/// fails here even though the self-consistent round-trips stay green.
+#[test]
+fn test_boundary_fit_recovers_radii_from_csharp_convention_photo_model() {
+    use disc_core::patterns::boundary_phase_at_radius;
+    use disc_core::solver::fit_boundary_curves_with_prior;
+
+    let cases: Vec<DiscParameters> = vec![
+        DiscParameters::default_dvd(),
+        DiscParameters::default_cd(),
+        DiscParameters::default_bluray(),
+    ];
+    for gen_p in cases {
+        // Truth offsets stay inside the C#-default ±0.01 mm WavyBoundary search box.
+        let mut true_p = gen_p.clone();
+        true_p.inner_radius_mm = gen_p.inner_radius_mm + 0.006;
+        true_p.outer_radius_mm = gen_p.outer_radius_mm - 0.0045;
+
+        let gen_g = DiscGeometry::new(&gen_p).unwrap();
+        let act_g = DiscGeometry::new(&true_p).unwrap();
+        let rotation = 0.3_f64;
+        let band = true_p.outer_radius_mm - true_p.inner_radius_mm;
+
+        let mut segments = Vec::new();
+        for (arm, arm_offset) in [(-std::f64::consts::FRAC_PI_2), (std::f64::consts::FRAC_PI_2)]
+            .into_iter()
+            .enumerate()
+        {
+            // Dense radial sampling: the actual-vs-generated phase drifts by several
+            // rad/mm, and the fitter (like C#) rejects traces with near-half-turn gaps.
+            let mut pts = Vec::with_capacity(160);
+            for i in 0..160 {
+                let r = true_p.inner_radius_mm + 0.5
+                    + (band - 1.0) * (i as f64) / 159.0;
+                let progress = act_g.progress_at_radius(r);
+                let (src_r, src_ang) = gen_g.at_progress(progress);
+                let actual_ang = act_g.angle_at_radius_ext(r).unwrap();
+                // C# CalibrationCrossModel: unsigned phase plus the frozen source profile.
+                let phase = (actual_ang - src_ang) + boundary_phase_at_radius(src_r, &gen_p);
+                let theta_obs = arm_offset + rotation + phase;
+                pts.push((r * theta_obs.cos(), r * theta_obs.sin()));
+            }
+            segments.push(CurveTraceSegment { id: arm, points_mm: pts });
+        }
+
+        let fit = fit_boundary_curves_with_prior(&segments, &gen_p, Some(&gen_p), 0.01)
+            .unwrap_or_else(|e| panic!("{} boundary fit failed: {e}", gen_p.family.label()));
+        assert!(
+            fit.succeeded,
+            "{} boundary fit must succeed on clean synthetic data: {:?}",
+            gen_p.family.label(),
+            fit.warnings
+        );
+        assert!(
+            (fit.updated_params.inner_radius_mm - true_p.inner_radius_mm).abs() < 0.01,
+            "{} R_in mismatch: {} vs {}",
+            gen_p.family.label(),
+            fit.updated_params.inner_radius_mm,
+            true_p.inner_radius_mm
+        );
+        assert!(
+            (fit.updated_params.outer_radius_mm - true_p.outer_radius_mm).abs() < 0.01,
+            "{} R_out mismatch: {} vs {}",
+            gen_p.family.label(),
+            fit.updated_params.outer_radius_mm,
+            true_p.outer_radius_mm
+        );
+        assert!(
+            fit.rms_error_mm < 0.02,
+            "{} RMS unexpectedly high: {}",
+            gen_p.family.label(),
+            fit.rms_error_mm
+        );
+    }
+}

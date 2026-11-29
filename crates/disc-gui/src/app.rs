@@ -1589,14 +1589,15 @@ impl StudioApp {
                 }
             }
             CalibrationPattern::Boundary => {
+                // Core (like C# MinimumPointsPerSegment) requires >= 3 distinct points per segment.
                 let segs: Vec<CurveTraceSegment> = self
                     .calib_boundary_segments
                     .iter()
-                    .filter(|s| s.points_mm.len() >= 2)
+                    .filter(|s| s.points_mm.len() >= 3)
                     .cloned()
                     .collect();
                 if segs.is_empty() {
-                    self.notify("Постройте хотя бы одну кривую (мин. 2 точки)", pal.warning);
+                    self.notify("Постройте хотя бы одну кривую (мин. 3 точки на фрагмент)", pal.warning);
                     return;
                 }
                 // C# CalibrationBoundaryFitter parity: the ±0.05 mm search box requires Coarse.
@@ -1608,7 +1609,10 @@ impl StudioApp {
                     return;
                 }
                 let prior = self.calib_params.clone();
-                match fit_boundary_curves_with_prior(&segs, &self.calib_gen_params, Some(&prior), 0.02) {
+                // C# CalibrationViewModel parity: WavyBoundary default search box is ±0.01 mm
+                // (0.05 is only the hard cap; wider boxes trip the winding-linearization guard
+                // on full-capacity DVDs and hard-fail the stage).
+                match fit_boundary_curves_with_prior(&segs, &self.calib_gen_params, Some(&prior), 0.01) {
                     Ok(fit) => {
                         self.calib_last_rotation_rad = fit.rotation_rad;
                         self.calib_predicted_curves = predict_calibration_curves(

@@ -744,14 +744,11 @@ impl DiscGeometry {
 
     #[inline]
     pub fn polar_to_xy(&self, r: f64, theta: f64) -> (f64, f64) {
-        let angle = if self.family == DiscFamily::BluRay {
-            // BD objective view: clockwise unless flipped
-            if self.clockwise {
-                self.start_angle_rad + theta
-            } else {
-                self.start_angle_rad - theta
-            }
-        } else if self.clockwise {
+        // C# parity: one winding convention for every family. The DVD writer applies an
+        // extra `-y_mm` flip (FastDispersionImageWriter `-yMm`), so `clockwise: true`
+        // lands the pattern at +theta in y-down sample space; CD/BD sample without a
+        // flip, so their default `clockwise: false` must also produce +theta here.
+        let angle = if self.clockwise {
             self.start_angle_rad - theta
         } else {
             self.start_angle_rad + theta
@@ -837,10 +834,12 @@ impl DiscGeometry {
 
     /// Spatial angle sign for track spiral progression (+1 or -1) in Y-down rectified disc space.
     /// Note: DVD applies `-y_mm` in `dvd.rs` (matching `FastDispersionImageWriter.cs`), so `clockwise: true`
-    /// produces `+theta` in Y-down coordinates, matching Blu-ray objective view.
+    /// produces `+theta` in Y-down coordinates; CD and Blu-ray sample without a y-flip, so their
+    /// default `clockwise: false` also produces `+theta`, matching the C# solver which uses one
+    /// unsigned phase model (`actual.AngleAtRadius - source.Angle`) for every family.
     #[inline]
     pub fn spiral_angle_sign(&self) -> f64 {
-        if matches!(self.family, DiscFamily::BluRay | DiscFamily::Dvd) {
+        if self.family == DiscFamily::Dvd {
             if self.clockwise { 1.0 } else { -1.0 }
         } else if self.clockwise {
             -1.0
