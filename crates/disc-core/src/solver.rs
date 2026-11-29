@@ -1720,20 +1720,31 @@ fn prepare_curve_data(segments: &[CurveTraceSegment], pattern: CalibrationPatter
             let diff = normalize_angle(cur - angles[i - 1]);
             angles.push(angles[i - 1] + diff);
         }
-        let w_seg = 1.0 / ((non_empty.len() as f64) * (pts.len() as f64));
+        let mut w_raw = Vec::with_capacity(pts.len());
+        let mut w_raw_sum = 0.0;
         for i in 0..pts.len() {
-            let slope = if pts.len() >= 2 {
-                let prev = i.saturating_sub(1);
-                let next = (i + 1).min(pts.len() - 1);
-                let dr = (radii[next] - radii[prev]).abs();
-                if dr > 1e-4 {
-                    (angles[next] - angles[prev]) / dr
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
+            let prev = i.saturating_sub(1);
+            let next = (i + 1).min(pts.len() - 1);
+            let w_i = (radii[next] - radii[prev]).max(1e-8);
+            w_raw.push(w_i);
+            w_raw_sum += w_i;
+        }
+        let w_norm = 1.0 / ((non_empty.len() as f64) * w_raw_sum.max(1e-12));
+        for i in 0..pts.len() {
+            // 5-point local linear regression for observed tangent slope (suppresses click jitter)
+            let lo = i.saturating_sub(2);
+            let hi = (i + 2).min(pts.len() - 1);
+            let n_win = (hi - lo + 1) as f64;
+            let r_mean = radii[lo..=hi].iter().sum::<f64>() / n_win;
+            let a_mean = angles[lo..=hi].iter().sum::<f64>() / n_win;
+            let mut var = 0.0;
+            let mut cov = 0.0;
+            for k in lo..=hi {
+                let dr = radii[k] - r_mean;
+                var += dr * dr;
+                cov += dr * (angles[k] - a_mean);
+            }
+            let slope = if var > 1e-12 { cov / var } else { 0.0 };
             let scale = (radii[i] / (1.0 + (radii[i] * slope).powi(2)).sqrt()).max(0.1);
             data.push(PhaseDatum {
                 group: g_idx,
@@ -1741,7 +1752,7 @@ fn prepare_curve_data(segments: &[CurveTraceSegment], pattern: CalibrationPatter
                 r: radii[i],
                 theta: angles[i],
                 ang_scale: scale,
-                weight: w_seg,
+                weight: w_raw[i] * w_norm,
             });
         }
     }
@@ -1981,10 +1992,8 @@ pub fn fit_fine_curves_and_rings_with_prior(
         }
     }
 
-    let effective_prior = ring_prior
-        .as_ref()
-        .map(|rf| &rf.updated_params)
-        .or(prior_params);
+    // Never let noisy CV-detected concentric rings override an explicit Coarse/Boundary prior.
+    let effective_prior = prior_params.or_else(|| ring_prior.as_ref().map(|rf| &rf.updated_params));
     fit_fine_cross_curves_with_prior(arms, gen_params, effective_prior, radius_range_mm, fit_cubic)
 }
 
@@ -2028,7 +2037,7 @@ fn fit_curve_radii_and_pitch(
     let mut seeds: Vec<([f64; 5], f64)> = Vec::new();
     if pattern == CalibrationPattern::Fine {
         for (ri_s, ro_s) in estimate_cross_shape_seeds(&data, group_count, &gen_geom, gen_params) {
-            let mut cand = gen_params.clone();
+            let mut cand = seed_src.clone();
             cand.inner_radius_mm = ri_s.clamp(16.0, 38.0);
             cand.outer_radius_mm = ro_s.clamp(cand.inner_radius_mm + 10.0, 60.0);
             if let Some(ev) = eval_curve_model(
@@ -2130,40 +2139,50 @@ fn fit_curve_radii_and_pitch(
                 let period = (2.0 * PI) / mult;
 
                 let mut grid = vec![f64::INFINITY; cols * rows];
+                let mut diff_buf = vec![0.0f64; data.len()];
+                let mut grp_means = vec![0.0f64; group_count];
+                let mut grp_weights = vec![0.0f64; group_count];
                 for row in 0..rows {
                     let ro = lo_out + (hi_out - lo_out) * (row as f64) / ((rows - 1) as f64);
                     let dro = ro - center_cand.outer_radius_mm;
                     for col in 0..cols {
                         let ri = lo_in + (hi_in - lo_in) * (col as f64) / ((cols - 1) as f64);
                         let dri = ri - center_cand.inner_radius_mm;
-                        let mut cos_s = 0.0;
-                        let mut sin_s = 0.0;
-                        let mut diff_buf = [0.0f64; 64];
-                        let use_buf = data.len() <= 64;
-                        let mut diffs_vec = if use_buf { Vec::new() } else { Vec::with_capacity(data.len()) };
+                        grp_means.fill(0.0);
+                        grp_weights.fill(0.0);
                         for (idx, d) in data.iter().enumerate() {
                             let ph = ph0[idx] + din[idx] * dri + dou[idx] * dro;
                             let df = d.theta - ph;
+                            diff_buf[idx] = df;
                             let w = d.weight * d.ang_scale * d.ang_scale;
-                            cos_s += w * (mult * df).cos();
-                            sin_s += w * (mult * df).sin();
-                            if use_buf {
-                                diff_buf[idx] = df;
-                            } else {
-                                diffs_vec.push(df);
+                            grp_means[d.group] += w * df;
+                            grp_weights[d.group] += w;
+                        }
+                        let mut cos_s = 0.0;
+                        let mut sin_s = 0.0;
+                        for g in 0..group_count {
+                            if grp_weights[g] > 0.0 {
+                                grp_means[g] /= grp_weights[g];
+                                cos_s += grp_weights[g] * (mult * grp_means[g]).cos();
+                                sin_s += grp_weights[g] * (mult * grp_means[g]).sin();
                             }
                         }
                         let rot = sin_s.atan2(cos_s) / mult;
+                        // Unwrap once per continuous arm/segment (never per-point, which would erase spiral winding).
                         let mut cost = 0.0;
+                        let mut w_tot = 0.0;
                         for (idx, d) in data.iter().enumerate() {
-                            let df = if use_buf { diff_buf[idx] } else { diffs_vec[idx] };
-                            let e_ang = df - rot;
-                            let wrapped = e_ang - period * (e_ang / period).round();
-                            let err = (wrapped * d.ang_scale).abs();
-                            let h = if err <= delta_mm { 0.5 * err * err } else { delta_mm * (err - 0.5 * delta_mm) };
+                            let shift = period * ((rot - grp_means[d.group]) / period).round();
+                            let err = ((diff_buf[idx] + shift - rot) * d.ang_scale).abs();
+                            let h = if err <= delta_mm {
+                                0.5 * err * err
+                            } else {
+                                delta_mm * (err - 0.5 * delta_mm)
+                            };
                             cost += d.weight * h;
+                            w_tot += d.weight;
                         }
-                        grid[row * cols + col] = cost;
+                        grid[row * cols + col] = cost / w_tot.max(1e-12);
                     }
                 }
                 for row in 0..rows {
@@ -2193,7 +2212,7 @@ fn fit_curve_radii_and_pitch(
                 let ri = lo_in + (hi_in - lo_in) * (i as f64) / ((steps - 1) as f64);
                 for j in 0..steps {
                     let ro = lo_out + (hi_out - lo_out) * (j as f64) / ((steps - 1) as f64);
-                    let mut cand = gen_params.clone();
+                    let mut cand = seed_src.clone();
                     cand.inner_radius_mm = ri;
                     cand.outer_radius_mm = ro;
                     if let Some(ev) = eval_curve_model(
@@ -2330,6 +2349,43 @@ fn fit_curve_radii_and_pitch(
         }
     }
 
+    // Adaptive Huber scale pass (C# CalibrationCrossFitter parity):
+    // if a minority of bad clicks inflates RMS far above the median residual, tighten delta and re-refine 2-DOF.
+    let mut effective_delta = delta_mm;
+    if !best_eval.residuals.is_empty() {
+        let mut abs_res: Vec<f64> = best_eval.residuals.iter().map(|r| r.abs()).collect();
+        abs_res.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_abs = if abs_res.len() % 2 == 1 {
+            abs_res[abs_res.len() / 2]
+        } else {
+            0.5 * (abs_res[abs_res.len() / 2 - 1] + abs_res[abs_res.len() / 2])
+        };
+        if best_eval.rms_mm > median_abs * 2.5 {
+            let tight = (3.0 * 1.4826 * median_abs).clamp(0.01, delta_mm);
+            if tight < delta_mm * 0.75 {
+                if let Some((vt, evt)) = refine_curve_lm(
+                    &best_vec,
+                    2,
+                    &data,
+                    group_count,
+                    &gen_geom,
+                    gen_params,
+                    pattern,
+                    symmetry_arms,
+                    tight,
+                    lo_in,
+                    hi_in,
+                    lo_out,
+                    hi_out,
+                ) {
+                    best_vec = vt;
+                    best_eval = evt;
+                    effective_delta = tight;
+                }
+            }
+        }
+    }
+
     // 2. Optional 5-DOF Cubic Pitch Refinement (R_in, R_out, c1, c2, c3)
     // C# CalibrationCubicFitter parity: >= 12 distinct radial levels & >= 60% radial coverage.
     if fit_cubic && pattern == CalibrationPattern::Fine {
@@ -2350,15 +2406,52 @@ fn fit_curve_radii_and_pitch(
                 gen_params,
                 pattern,
                 symmetry_arms,
-                delta_mm,
+                effective_delta,
                 c_lo_in,
                 c_hi_in,
                 c_lo_out,
                 c_hi_out,
             ) {
-                if ev5.cost < best_eval.cost * 0.995 {
+                let eval_v5 = |v: &[f64; 5]| -> Option<CurveEval> {
+                    if v[0] < c_lo_in
+                        || v[0] > c_hi_in
+                        || v[1] < c_lo_out
+                        || v[1] > c_hi_out
+                        || v[1] <= v[0] + 5.0
+                        || (v[2] - best_vec[2]).abs() > 0.05
+                        || (v[3] - best_vec[3]).abs() > 0.05
+                        || (v[4] - best_vec[4]).abs() > 0.05
+                    {
+                        return None;
+                    }
+                    let mut p = gen_params.clone();
+                    p.inner_radius_mm = v[0];
+                    p.outer_radius_mm = v[1];
+                    p.pitch_linear = v[2];
+                    p.pitch_quadratic = v[3];
+                    p.pitch_cubic = v[4];
+                    eval_curve_model(
+                        &data,
+                        group_count,
+                        &gen_geom,
+                        gen_params,
+                        &p,
+                        pattern,
+                        symmetry_arms,
+                        effective_delta,
+                    )
+                };
+                let indep_val = compute_curve_jacobian(&v5, &ev5, 5, &eval_v5)
+                    .map(|jac| jacobian_independence(&jac, &data, 5))
+                    .unwrap_or(-1.0);
+                let independent = indep_val >= 1e-7;
+                if ev5.cost < best_eval.cost * 0.995 && independent {
                     best_vec = v5;
                     best_eval = ev5;
+                } else if ev5.cost < best_eval.cost * 0.995 && !independent {
+                    warnings.push(
+                        "Точек недостаточно для разделения c1..c3 и радиусов R_in/R_out — сохранены уточнённые радиусы.".into(),
+                    );
                 }
             }
         } else {
@@ -2494,6 +2587,130 @@ fn estimate_cross_shape_seeds(
     out
 }
 
+/// Computes central-difference Jacobian (falling back to one-sided at bounds) for `dim` in {2, 5}.
+fn compute_curve_jacobian<F>(
+    cur: &[f64; 5],
+    cur_ev: &CurveEval,
+    dim: usize,
+    eval_vec: &F,
+) -> Option<Vec<[f64; 5]>>
+where
+    F: Fn(&[f64; 5]) -> Option<CurveEval>,
+{
+    let m = cur_ev.residuals.len();
+    let mut jac = vec![[0.0f64; 5]; m];
+    for k in 0..dim {
+        let eps = if k < 2 { 2e-6 } else { 2e-7 };
+        let mut vp = *cur;
+        vp[k] += eps;
+        let fwd = eval_vec(&vp);
+        let mut vm = *cur;
+        vm[k] -= eps;
+        let bwd = eval_vec(&vm);
+        match (fwd, bwd) {
+            (Some(ev_p), Some(ev_m)) => {
+                let span = 2.0 * eps;
+                for i in 0..m {
+                    jac[i][k] = (ev_p.residuals[i] - ev_m.residuals[i]) / span;
+                }
+            }
+            (Some(ev_p), None) => {
+                for i in 0..m {
+                    jac[i][k] = (ev_p.residuals[i] - cur_ev.residuals[i]) / eps;
+                }
+            }
+            (None, Some(ev_m)) => {
+                for i in 0..m {
+                    jac[i][k] = (cur_ev.residuals[i] - ev_m.residuals[i]) / eps;
+                }
+            }
+            (None, None) => return None,
+        }
+    }
+    Some(jac)
+}
+
+/// Modified Gram-Schmidt independence test (2 orthogonalization passes) matching C# `CalibrationCubicFitter`.
+fn jacobian_independence(jac: &[[f64; 5]], data: &[PhaseDatum], dim: usize) -> f64 {
+    let m = data.len();
+    if m == 0 || jac.len() != m {
+        return 0.0;
+    }
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(dim);
+    let mut independence = 1.0_f64;
+    for k in 0..dim {
+        let mut col: Vec<f64> = (0..m)
+            .map(|i| jac[i][k] * data[i].weight.max(0.0).sqrt())
+            .collect();
+        let norm = col.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !norm.is_finite() || norm <= 0.0 {
+            return 0.0;
+        }
+        for v in &mut col {
+            *v /= norm;
+        }
+        for _ in 0..2 {
+            for prev in &basis {
+                let proj: f64 = col.iter().zip(prev.iter()).map(|(a, b)| a * b).sum();
+                for (a, b) in col.iter_mut().zip(prev.iter()) {
+                    *a -= proj * b;
+                }
+            }
+        }
+        let rem = col.iter().map(|v| v * v).sum::<f64>().sqrt();
+        independence = independence.min(rem);
+        if !rem.is_finite() || rem < 1e-12 {
+            return 0.0;
+        }
+        for v in &mut col {
+            *v /= rem;
+        }
+        basis.push(col);
+    }
+    independence
+}
+
+/// Solves diagonally scaled Levenberg-Marquardt normal equations for `D` in {2, 5}.
+fn solve_scaled_lm_step<const D: usize>(
+    jac: &[[f64; 5]],
+    residuals: &[f64],
+    data: &[PhaseDatum],
+    delta_mm: f64,
+    lambda: f64,
+) -> Option<[f64; 5]> {
+    let mut jtj = [[0.0f64; D]; D];
+    let mut jtr = [0.0f64; D];
+    for (i, d) in data.iter().enumerate() {
+        let err = residuals[i].abs();
+        let hw = d.weight * if err <= delta_mm { 1.0 } else { delta_mm / err };
+        for a in 0..D {
+            jtr[a] -= hw * jac[i][a] * residuals[i];
+            for b in 0..=a {
+                jtj[a][b] += hw * jac[i][a] * jac[i][b];
+            }
+        }
+    }
+    let mut scales = [1.0f64; D];
+    for a in 0..D {
+        scales[a] = jtj[a][a].max(1e-30).sqrt();
+    }
+    for a in 0..D {
+        jtr[a] /= scales[a];
+        for b in 0..=a {
+            let v = jtj[a][b] / (scales[a] * scales[b]);
+            jtj[a][b] = v;
+            jtj[b][a] = v;
+        }
+        jtj[a][a] += lambda;
+    }
+    let s = solve_linear_system::<D>(&mut jtj, &mut jtr)?;
+    let mut out = [0.0f64; 5];
+    for a in 0..D {
+        out[a] = s[a] / scales[a];
+    }
+    Some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn refine_curve_lm(
     start: &[f64; 5],
@@ -2516,9 +2733,9 @@ fn refine_curve_lm(
             || v[1] < lo_out
             || v[1] > hi_out
             || v[1] <= v[0] + 5.0
-            || (v[2] - start[2]).abs() > 0.25
-            || (v[3] - start[3]).abs() > 0.25
-            || (v[4] - start[4]).abs() > 0.25
+            || (v[2] - start[2]).abs() > 0.05
+            || (v[3] - start[3]).abs() > 0.05
+            || (v[4] - start[4]).abs() > 0.05
         {
             return None;
         }
@@ -2542,90 +2759,32 @@ fn refine_curve_lm(
 
     let mut cur = *start;
     let mut cur_ev = eval_vec(&cur)?;
-    let mut lambda = 1e-4;
+    let mut lambda = if dim == 5 { 1e-5 } else { 1e-4 };
+    let max_iters = if dim == 5 { 120 } else { 60 };
+    let min_rms = if dim == 5 { 1e-7 } else { 1e-6 };
+    let min_diff = if dim == 5 { 1e-17 } else { 1e-13 };
+    let max_backtrack = if dim == 5 { 12 } else { 6 };
+    let max_lambda = if dim == 5 { 1e10 } else { 1e8 };
 
-    for _ in 0..50 {
-        if cur_ev.rms_mm < 1e-6 {
+    for _ in 0..max_iters {
+        if cur_ev.rms_mm < min_rms {
             break;
         }
-        let m = cur_ev.residuals.len();
-        let mut jac = vec![[0.0f64; 5]; m];
-        let mut ok = true;
-        for k in 0..dim {
-            let eps = if k < 2 { 1e-5 } else { 1e-6 };
-            let mut vp = cur;
-            vp[k] += eps;
-            if let Some(ev_p) = eval_vec(&vp) {
-                for i in 0..m {
-                    jac[i][k] = (ev_p.residuals[i] - cur_ev.residuals[i]) / eps;
-                }
-            } else {
-                vp[k] = cur[k] - eps;
-                if let Some(ev_m) = eval_vec(&vp) {
-                    for i in 0..m {
-                        jac[i][k] = (cur_ev.residuals[i] - ev_m.residuals[i]) / eps;
-                    }
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if !ok {
+        let Some(jac) = compute_curve_jacobian(&cur, &cur_ev, dim, &eval_vec) else {
             break;
-        }
+        };
 
-        let mut step = [0.0f64; 5];
-        if dim == 2 {
-            let mut jtj = [[0.0f64; 2]; 2];
-            let mut jtr = [0.0f64; 2];
-            for (i, d) in data.iter().enumerate() {
-                let err = cur_ev.residuals[i].abs();
-                let hw = d.weight * if err <= delta_mm { 1.0 } else { delta_mm / err };
-                for a in 0..2 {
-                    jtr[a] -= hw * jac[i][a] * cur_ev.residuals[i];
-                    for b in 0..=a {
-                        jtj[a][b] += hw * jac[i][a] * jac[i][b];
-                    }
-                }
-            }
-            jtj[0][1] = jtj[1][0];
-            jtj[0][0] += lambda * jtj[0][0].max(1e-6);
-            jtj[1][1] += lambda * jtj[1][1].max(1e-6);
-            if let Some(s2) = solve_linear_system::<2>(&mut jtj, &mut jtr) {
-                step[0] = s2[0];
-                step[1] = s2[1];
-            } else {
-                break;
-            }
+        let step = if dim == 2 {
+            solve_scaled_lm_step::<2>(&jac, &cur_ev.residuals, data, delta_mm, lambda)
         } else {
-            let mut jtj = [[0.0f64; 5]; 5];
-            let mut jtr = [0.0f64; 5];
-            for (i, d) in data.iter().enumerate() {
-                let err = cur_ev.residuals[i].abs();
-                let hw = d.weight * if err <= delta_mm { 1.0 } else { delta_mm / err };
-                for a in 0..5 {
-                    jtr[a] -= hw * jac[i][a] * cur_ev.residuals[i];
-                    for b in 0..=a {
-                        jtj[a][b] += hw * jac[i][a] * jac[i][b];
-                    }
-                }
-            }
-            for a in 0..5 {
-                for b in (a + 1)..5 {
-                    jtj[a][b] = jtj[b][a];
-                }
-                jtj[a][a] += lambda * jtj[a][a].max(1e-6);
-            }
-            if let Some(s5) = solve_linear_system::<5>(&mut jtj, &mut jtr) {
-                step = s5;
-            } else {
-                break;
-            }
-        }
+            solve_scaled_lm_step::<5>(&jac, &cur_ev.residuals, data, delta_mm, lambda)
+        };
+        let Some(step) = step else {
+            break;
+        };
 
         let mut improved = false;
-        for bk in 0..6 {
+        for bk in 0..max_backtrack {
             let scale = 0.5_f64.powi(bk);
             let mut cand = cur;
             for k in 0..dim {
@@ -2636,9 +2795,9 @@ fn refine_curve_lm(
                     let diff = cur_ev.cost - cand_ev.cost;
                     cur = cand;
                     cur_ev = cand_ev;
-                    lambda = (lambda * 0.4).max(1e-10);
+                    lambda = (lambda * 0.35).max(1e-12);
                     improved = true;
-                    if diff < 1e-13 {
+                    if diff < min_diff {
                         return Some((cur, cur_ev));
                     }
                     break;
@@ -2646,8 +2805,8 @@ fn refine_curve_lm(
             }
         }
         if !improved {
-            lambda *= 6.0;
-            if lambda > 1e8 {
+            lambda *= 8.0;
+            if lambda > max_lambda {
                 break;
             }
         }
@@ -3191,10 +3350,12 @@ pub fn auto_trace_pattern_curves(
             let q = n_ang / 4; // 90 deg
             let half_q = n_ang / 8; // 45 deg diagonal reference
             let mut arms: [Vec<(f64, f64)>; 4] = Default::default();
-            let mut prev_qi: Option<isize> = None;
+            let mut arm_scores = [0.0f64; 4];
+            let mut prev_qi: Option<f64> = None;
             let mut arm_deg = [0.0f64; 4];
             let mut conf_sum = 0.0;
             let mut valid_steps = 0usize;
+            let pol_sign = if approx_params.transform.invert_colors { -1.0 } else { 1.0 };
 
             for ri in 0..n_r {
                 let r = (r_in + 0.8) + (r_out - r_in - 1.6) * (ri as f64) / ((n_r - 1) as f64);
@@ -3207,63 +3368,107 @@ pub fn auto_trace_pattern_curves(
                         sample_mm(r * th.cos(), r * th.sin())
                     })
                     .collect();
-                let mut best_qi = 0usize;
-                let mut best_score = f64::NEG_INFINITY;
+                let mut scores = vec![0.0f64; q];
+                let mut per_arm_all = vec![[0.0f64; 4]; q];
                 for qi in 0..q {
-                    // Continuity window +/- 18 deg when tracking outward
-                    if let Some(pq) = prev_qi {
-                        let d = ((qi as isize - pq + q as isize / 2).rem_euclid(q as isize)) - (q as isize / 2);
-                        if d.abs() > 18 {
-                            continue;
-                        }
-                    }
                     let mut s = 0.0;
-                    let pol_sign = if approx_params.transform.invert_colors { -1.0 } else { 1.0 };
                     for k in 0..4 {
                         let arm_v = ring[(qi + k * q) % n_ang];
                         let diag_v = ring[(qi + half_q + k * q) % n_ang];
-                        s += pol_sign * (diag_v - arm_v);
+                        let c = pol_sign * (diag_v - arm_v);
+                        per_arm_all[qi][k] = c;
+                        // Clamp negative glare inversions so 1-2 washed-out arms don't cancel visible ones
+                        s += c.max(-0.08);
                     }
-                    if s > best_score {
-                        best_score = s;
+                    scores[qi] = s;
+                }
+                let mut best_qi = 0usize;
+                let mut best_smooth = f64::NEG_INFINITY;
+                for qi in 0..q {
+                    // Continuity window +/- 18 deg when tracking outward
+                    if let Some(pq) = prev_qi {
+                        let d = ((qi as f64 - pq + (q as f64) * 0.5).rem_euclid(q as f64)) - (q as f64) * 0.5;
+                        if d.abs() > 18.0 {
+                            continue;
+                        }
+                    }
+                    // Symmetric 5-tap smoothing places best_qi at the centerline of wider inner arms
+                    let mut sm = 0.0;
+                    for tap in -2isize..=2isize {
+                        let idx = (qi as isize + tap).rem_euclid(q as isize) as usize;
+                        sm += scores[idx];
+                    }
+                    if sm > best_smooth {
+                        best_smooth = sm;
                         best_qi = qi;
                     }
                 }
+                let best_score = scores[best_qi];
                 if best_score / 4.0 < 0.02 {
                     continue;
                 }
+                // Sub-degree centroid around best_qi across the dark stripe plateau
+                let thresh = best_score * 0.80;
+                let mut w_sum = 0.0;
+                let mut d_sum = 0.0;
+                for off in -7isize..=7isize {
+                    let idx = (best_qi as isize + off).rem_euclid(q as isize) as usize;
+                    let sc = scores[idx];
+                    if sc >= thresh && sc > 0.0 {
+                        let w = sc - thresh * 0.5;
+                        w_sum += w;
+                        d_sum += w * (off as f64);
+                    }
+                }
+                let cur_deg = (best_qi as f64) + if w_sum > 0.0 { d_sum / w_sum } else { 0.0 };
+
                 // Unwrap continuously so crossing 0°/90° never swaps arm identities!
-                let cur_qi = best_qi as isize;
                 if let Some(pq) = prev_qi {
-                    let delta = ((cur_qi - pq + q as isize / 2).rem_euclid(q as isize)) - (q as isize / 2);
+                    let delta = ((cur_deg - pq + (q as f64) * 0.5).rem_euclid(q as f64)) - (q as f64) * 0.5;
                     for ad in &mut arm_deg {
-                        *ad += delta as f64;
+                        *ad += delta;
                     }
                 } else {
                     for k in 0..4 {
-                        arm_deg[k] = (best_qi + k * q) as f64;
+                        arm_deg[k] = cur_deg + (k * q) as f64;
                     }
                 }
-                prev_qi = Some(cur_qi);
+                prev_qi = Some(cur_deg);
                 conf_sum += best_score / 4.0;
                 valid_steps += 1;
                 for k in 0..4 {
+                    arm_scores[k] += per_arm_all[best_qi][k];
                     let th = arm_deg[k].to_radians();
                     arms[k].push((r * th.cos(), r * th.sin()));
                 }
             }
 
-            let curve_segments = arms
+            let step_denom = valid_steps.max(1) as f64;
+            let best_arm_idx = arm_scores
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let mut curve_segments: Vec<CurveTraceSegment> = arms
                 .into_iter()
                 .enumerate()
+                .filter(|(k, pts)| {
+                    !pts.is_empty() && (arm_scores[*k] / step_denom >= 0.015 || *k == best_arm_idx)
+                })
                 .map(|(id, points_mm)| CurveTraceSegment { id, points_mm })
                 .collect();
+            if curve_segments.is_empty() {
+                curve_segments.push(CurveTraceSegment { id: 0, points_mm: Vec::new() });
+            }
+            let arm_count = curve_segments.iter().filter(|s| !s.points_mm.is_empty()).count();
             let note = if detected_rings.is_empty() {
-                "Авто-трассировка Fine (4 луча креста)".to_string()
+                format!("Авто-трассировка Fine ({} лучей креста)", arm_count)
             } else {
                 format!(
-                    "Авто-трассировка Fine ({} колец + 4 луча креста)",
-                    detected_rings.len()
+                    "Авто-трассировка Fine ({} колец + {} лучей креста)",
+                    detected_rings.len(),
+                    arm_count
                 )
             };
             Ok(AutoTraceResult {

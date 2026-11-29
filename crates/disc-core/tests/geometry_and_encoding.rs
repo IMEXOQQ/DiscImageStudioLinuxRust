@@ -181,11 +181,11 @@ fn test_calibration_patterns_with_disc_geometry() {
     let right = CalibrationPattern::Boundary.sample_with_geom(mid_r, 0.0, &p, &g);
     assert_ne!(left, right);
 
-    // Fine pattern hits 0/90/180/270 deg crosshair axes (~1.2 mm wide) AND concentric rings every 4 mm
+    // Fine pattern hits 0/90/180/270 deg crosshair axes (tapered ~1.7..2.7 mm wide) AND concentric rings every 4 mm
     assert!(p.clockwise, "DVD default must use clockwise: true matching original");
     assert!(CalibrationPattern::Fine.sample_with_geom(35.0, 0.0, &p, &g));
     assert!(CalibrationPattern::Fine.sample_with_geom(35.0, 0.55, &p, &g));
-    assert!(!CalibrationPattern::Fine.sample_with_geom(35.0, 0.80, &p, &g));
+    assert!(!CalibrationPattern::Fine.sample_with_geom(35.0, 1.50, &p, &g));
     assert!(CalibrationPattern::Fine.sample_with_geom(0.0, -35.0, &p, &g));
     let a = 22.5f64.to_radians();
     // r=35.0 is between rings (33.5 and 37.5), so diagonal misses

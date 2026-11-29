@@ -624,8 +624,9 @@ fn test_full_iso_calibration_roundtrip_coarse_anglesweep_boundary_fine() {
         );
 
         // 3. Burn Fine ISO under Boundary-calibrated params, read back on variable-pitch disc
+        // (16_384 sectors has 140x fewer turns than 4.7 GB DVD, so 0.015 produces ~1 mm visible bend)
         let mut true_fine_p = true_p.clone();
-        true_fine_p.pitch_linear = 2.5e-4;
+        true_fine_p.pitch_linear = 0.015;
         let fine_iso = dir.join(format!("fine_{cw}.iso"));
         generate_dvd_calibration_iso(
             &fine_iso,
@@ -719,4 +720,84 @@ fn test_coarse_glare_sector_and_bluray_alignment_and_fine_cubic_guard() {
     }];
     let res = fit_fine_cross_curves(&sparse_arms, &gen_p, 0.15, true).unwrap();
     assert!(!res.warnings.is_empty(), "Expected warning when < 12 radial levels are provided with fit_cubic=true");
+}
+
+#[test]
+fn test_fine_full_capacity_cubic_pitch_and_boundary_prior_preservation() {
+    use disc_core::patterns::CalibrationSampler;
+    use disc_core::solver::fit_fine_curves_and_rings_with_prior;
+
+    // 1. Full 4.7 GB DVD (`2_295_104` sectors) where even tiny radius/pitch offsets wrap > 180 deg!
+    let mut gen_p = DiscParameters::default_dvd();
+    gen_p.inner_radius_mm = 24.0;
+    gen_p.outer_radius_mm = 58.0;
+    gen_p.total_sectors = 2_297_888;
+    gen_p.usable_sectors = 2_297_888;
+
+    let mut true_p = gen_p.clone();
+    true_p.inner_radius_mm = 24.0012;
+    true_p.outer_radius_mm = 57.9993;
+    true_p.pitch_linear = 0.0002;
+    true_p.pitch_quadratic = -0.00026;
+    true_p.pitch_cubic = 0.00018;
+
+    let curves = predict_calibration_curves(&gen_p, &true_p, CalibrationPattern::Fine, 0.47);
+    // Use a single clearly visible arm (~60 points) just like CalibrationCubicPitchTests in original C#
+    let single_arm = vec![CurveTraceSegment {
+        id: 0,
+        points_mm: curves[0].iter().step_by(6).copied().collect(),
+    }];
+    // Pass noisy/shifted CV ring radii alongside an accurate Boundary prior — Boundary prior must NOT be overwritten
+    let noisy_rings = vec![25.1, 29.9, 33.1, 37.9, 41.2, 45.8];
+    let res = fit_fine_curves_and_rings_with_prior(
+        &single_arm,
+        &noisy_rings,
+        &gen_p,
+        Some(&gen_p),
+        0.05,
+        true,
+    )
+    .unwrap();
+    assert!(
+        res.rms_error_mm < 0.02,
+        "Full-capacity DVD Fine RMS unexpectedly high: {}",
+        res.rms_error_mm
+    );
+    assert!(
+        (res.updated_params.inner_radius_mm - true_p.inner_radius_mm).abs() < 0.02,
+        "Full-capacity Fine R_in mismatch: {} vs {}",
+        res.updated_params.inner_radius_mm,
+        true_p.inner_radius_mm
+    );
+    assert!(
+        (res.updated_params.outer_radius_mm - true_p.outer_radius_mm).abs() < 0.02,
+        "Full-capacity Fine R_out mismatch: {} vs {}",
+        res.updated_params.outer_radius_mm,
+        true_p.outer_radius_mm
+    );
+    assert!(
+        (res.updated_params.pitch_linear - true_p.pitch_linear).abs() < 2e-5,
+        "Full-capacity Fine c1 mismatch: {} vs {}",
+        res.updated_params.pitch_linear,
+        true_p.pitch_linear
+    );
+    assert!(
+        (res.updated_params.pitch_quadratic - true_p.pitch_quadratic).abs() < 3e-5,
+        "Full-capacity Fine c2 mismatch: {} vs {}",
+        res.updated_params.pitch_quadratic,
+        true_p.pitch_quadratic
+    );
+    assert!(
+        (res.updated_params.pitch_cubic - true_p.pitch_cubic).abs() < 3e-5,
+        "Full-capacity Fine c3 mismatch: {} vs {}",
+        res.updated_params.pitch_cubic,
+        true_p.pitch_cubic
+    );
+
+    // 2. Verify sample_fine keeps exact 0/90/180/270 centerlines and wider inner stroke than outer
+    let sampler = CalibrationSampler::new(CalibrationPattern::Fine, &gen_p).unwrap();
+    assert!(sampler.sample_xy(0.0, 26.0));
+    assert!(sampler.sample_xy(1.1, 26.0)); // wider near R_in stays dark
+    assert!(!sampler.sample_xy(1.1, 56.0)); // narrower near R_out (0.85 mm half-width) is already light
+    assert!(sampler.sample_xy(0.7, 56.0));
 }

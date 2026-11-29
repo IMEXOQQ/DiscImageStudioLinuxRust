@@ -1487,17 +1487,24 @@ impl StudioApp {
         }
     }
 
-    pub fn apply_coarse_radii_to_target(&mut self) {
+    /// Applies solved calibration parameters (`R_in`, `R_out`, `c1..c3`, sectors) to the next target generator.
+    pub fn apply_calib_params_to_target(&mut self) {
         let pal = self.palette();
         self.calib_gen_params.inner_radius_mm = self.calib_params.inner_radius_mm;
         self.calib_gen_params.outer_radius_mm = self.calib_params.outer_radius_mm;
+        self.calib_gen_params.pitch_linear = self.calib_params.pitch_linear;
+        self.calib_gen_params.pitch_quadratic = self.calib_params.pitch_quadratic;
+        self.calib_gen_params.pitch_cubic = self.calib_params.pitch_cubic;
+        self.calib_gen_params.total_sectors = self.calib_params.total_sectors;
+        self.calib_gen_params.usable_sectors = self.calib_params.usable_sectors;
         self.calib_nominal_fine_rings = fine_ring_radii_mm(&self.calib_gen_params);
         self.calib_readback_stats =
             compute_calibration_readback_stats(self.calib_session.pattern, &self.calib_gen_params);
+        self.calib_show_predicted = false;
         self.calib_target_dirty = true;
         self.notify(
             format!(
-                "Радиусы R_in={:.4}, R_out={:.4} мм применены для следующей мишени",
+                "Параметры R_in={:.4}, R_out={:.4} мм (и шаг c1..c3) применены для следующей мишени",
                 self.calib_gen_params.inner_radius_mm, self.calib_gen_params.outer_radius_mm
             ),
             pal.success,
@@ -1651,12 +1658,12 @@ impl StudioApp {
                     return;
                 }
                 let prior = self.calib_params.clone();
-                let (prior_opt, range) = if self.calib_session.boundary_rms_mm.is_some()
-                    || self.calib_session.coarse_rms_mm.is_some()
-                {
-                    (Some(&prior), 0.35)
+                let (prior_opt, range) = if self.calib_session.boundary_rms_mm.is_some() {
+                    (Some(&prior), 0.05)
+                } else if self.calib_session.coarse_rms_mm.is_some() {
+                    (Some(&prior), 0.15)
                 } else {
-                    (None, 0.8)
+                    (None, 0.60)
                 };
                 match fit_fine_curves_and_rings_with_prior(
                     &valid_segs,
@@ -1832,6 +1839,18 @@ impl StudioApp {
         }
         match self.preset_store.save_user_preset(preset) {
             Ok(()) => {
+                // Keep target generation parameters in sync with the saved calibration preset
+                self.calib_gen_params.inner_radius_mm = self.calib_params.inner_radius_mm;
+                self.calib_gen_params.outer_radius_mm = self.calib_params.outer_radius_mm;
+                self.calib_gen_params.pitch_linear = self.calib_params.pitch_linear;
+                self.calib_gen_params.pitch_quadratic = self.calib_params.pitch_quadratic;
+                self.calib_gen_params.pitch_cubic = self.calib_params.pitch_cubic;
+                self.calib_nominal_fine_rings = fine_ring_radii_mm(&self.calib_gen_params);
+                self.calib_readback_stats = compute_calibration_readback_stats(
+                    self.calib_session.pattern,
+                    &self.calib_gen_params,
+                );
+                self.calib_target_dirty = true;
                 self.last_saved_preset_id = Some(id.clone());
                 self.launcher_family = self.calib_params.family;
                 self.launcher_preset_id = id.clone();
@@ -3290,5 +3309,21 @@ mod tests {
             vec![25.5, 29.5, 33.5, 37.5]
         );
         let _ = std::fs::remove_dir_all(&dir);
+
+        // apply_calib_params_to_target propagates Boundary/Fine radii, c1..c3 and sectors to calib_gen_params
+        app.calib_params.inner_radius_mm = 23.961;
+        app.calib_params.outer_radius_mm = 58.042;
+        app.calib_params.pitch_linear = -3.1e-5;
+        app.calib_params.pitch_quadratic = 4.2e-5;
+        app.calib_params.pitch_cubic = -2.0e-5;
+        app.calib_params.total_sectors = 2_297_888;
+        app.calib_params.usable_sectors = 2_297_888;
+        app.apply_calib_params_to_target();
+        assert!((app.calib_gen_params.inner_radius_mm - 23.961).abs() < 1e-9);
+        assert!((app.calib_gen_params.outer_radius_mm - 58.042).abs() < 1e-9);
+        assert!((app.calib_gen_params.pitch_linear + 3.1e-5).abs() < 1e-12);
+        assert!((app.calib_gen_params.pitch_quadratic - 4.2e-5).abs() < 1e-12);
+        assert!((app.calib_gen_params.pitch_cubic + 2.0e-5).abs() < 1e-12);
+        assert_eq!(app.calib_gen_params.total_sectors, 2_297_888);
     }
 }

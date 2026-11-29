@@ -19,8 +19,8 @@ const GL_WEIGHTS: [f64; 4] = [
     0.1012285362903763,
 ];
 
-const SEGMENT_REL_TOL: f64 = 1e-12;
-const MAX_SUBDIVISION_DEPTH: u32 = 12;
+const ANGLE_HERMITE_TOL: f64 = 5e-10;
+const MAX_SUBDIVISION_DEPTH: u32 = 20;
 
 #[derive(Debug, Clone, Copy)]
 struct Segment {
@@ -235,12 +235,12 @@ impl ExactSpiralGeometry {
             segments: Vec::new(),
         };
 
-        let thin_len = geom.integrate(inner_radius_mm, outer_radius_mm, 1.0, true).length;
+        let thin_len = geom.integrate_adaptive(inner_radius_mm, outer_radius_mm, 1.0, true).length;
         let mut lower = 0.0;
         let mut upper = track_length_mm / thin_len;
         let mut inv_b = upper;
         for _ in 0..80 {
-            let val = geom.integrate(inner_radius_mm, outer_radius_mm, inv_b, false);
+            let val = geom.integrate_adaptive(inner_radius_mm, outer_radius_mm, inv_b, false);
             let err = val.length - track_length_mm;
             if err.abs() <= track_length_mm * 2e-15 {
                 break;
@@ -323,6 +323,45 @@ impl ExactSpiralGeometry {
         }
     }
 
+    fn integrate_adaptive(&self, r0: f64, r1: f64, inv_b: f64, thin: bool) -> IntegralVal {
+        self.integrate_adaptive_impl(r0, r1, inv_b, thin, 0)
+    }
+
+    fn integrate_adaptive_impl(
+        &self,
+        r0: f64,
+        r1: f64,
+        inv_b: f64,
+        thin: bool,
+        depth: u32,
+    ) -> IntegralVal {
+        let whole = self.integrate(r0, r1, inv_b, thin);
+        let mid = 0.5 * (r0 + r1);
+        if depth >= MAX_SUBDIVISION_DEPTH || mid == r0 || mid == r1 {
+            return whole;
+        }
+        let left = self.integrate(r0, mid, inv_b, thin);
+        let right = self.integrate(mid, r1, inv_b, thin);
+        let split_len = left.length + right.length;
+        let split_ang = left.angle + right.angle;
+        if (split_len - whole.length).abs() <= split_len.abs() * 8e-15
+            && (split_ang - whole.angle).abs() <= split_ang.abs() * 8e-15
+        {
+            return IntegralVal {
+                length: split_len,
+                angle: split_ang,
+                derivative: left.derivative + right.derivative,
+            };
+        }
+        let l_sub = self.integrate_adaptive_impl(r0, mid, inv_b, thin, depth + 1);
+        let r_sub = self.integrate_adaptive_impl(mid, r1, inv_b, thin, depth + 1);
+        IntegralVal {
+            length: l_sub.length + r_sub.length,
+            angle: l_sub.angle + r_sub.angle,
+            derivative: l_sub.derivative + r_sub.derivative,
+        }
+    }
+
     fn build_segments(
         &self,
         r0: f64,
@@ -331,29 +370,49 @@ impl ExactSpiralGeometry {
         out: &mut Vec<Segment>,
         depth: u32,
     ) {
+        let width = r1 - r0;
+        let mid = r0 + 0.5 * width;
         let whole = self.integrate(r0, r1, inv_b, false);
-        let mid = 0.5 * (r0 + r1);
         let left = self.integrate(r0, mid, inv_b, false);
         let right = self.integrate(mid, r1, inv_b, false);
-        let err_l = (left.length + right.length - whole.length).abs();
-        let err_a = (left.angle + right.angle - whole.angle).abs();
-        if depth >= MAX_SUBDIVISION_DEPTH
-            || (err_l <= whole.length.abs() * SEGMENT_REL_TOL
-                && err_a <= whole.angle.abs() * SEGMENT_REL_TOL)
-        {
-            let q0 = self.shape(r0);
-            let q1 = self.shape(r1);
-            let g0 = inv_b / q0;
-            let g1 = inv_b / q1;
+        let split_len = left.length + right.length;
+        let split_ang = left.angle + right.angle;
+        let g0 = inv_b / self.shape(r0);
+        let g1 = inv_b / self.shape(r1);
+        let s0 = ((r0 * g0).powi(2) + 1.0).sqrt();
+        let s1 = ((r1 * g1).powi(2) + 1.0).sqrt();
+
+        // Validate Hermite interpolation at quarter points as well as midpoint
+        // (odd cubic-pitch error can vanish at the midpoint).
+        let length_tol = ANGLE_HERMITE_TOL * self.inner_radius_mm;
+        let mut accepted = (split_ang - whole.angle).abs() < ANGLE_HERMITE_TOL / 16.0
+            && (split_len - whole.length).abs() < length_tol / 16.0;
+        for i in 1..=3 {
+            if !accepted {
+                break;
+            }
+            let t = (i as f64) * 0.25;
+            let actual = if i == 2 {
+                left
+            } else {
+                self.integrate(r0, r0 + width * t, inv_b, false)
+            };
+            let h_ang = hermite(t, split_ang, width * g0, width * g1);
+            let h_len = hermite(t, split_len, width * s0, width * s1);
+            accepted = (h_ang - actual.angle).abs() < ANGLE_HERMITE_TOL
+                && (h_len - actual.length).abs() < length_tol;
+        }
+
+        if accepted || depth >= MAX_SUBDIVISION_DEPTH || mid == r0 || mid == r1 {
             out.push(Segment {
                 radius_start: r0,
-                width: r1 - r0,
+                width,
                 arc_start: 0.0,
-                arc_delta: left.length + right.length,
-                arc_deriv_start: ((r0 * g0).powi(2) + 1.0).sqrt(),
-                arc_deriv_end: ((r1 * g1).powi(2) + 1.0).sqrt(),
+                arc_delta: split_len,
+                arc_deriv_start: s0,
+                arc_deriv_end: s1,
                 angle_start: 0.0,
-                angle_delta: left.angle + right.angle,
+                angle_delta: split_ang,
                 angle_deriv_start: g0,
                 angle_deriv_end: g1,
             });

@@ -286,26 +286,33 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
                 );
             }
 
-            let radii_differ = (app.calib_gen_params.inner_radius_mm - app.calib_params.inner_radius_mm).abs() > 0.001
-                || (app.calib_gen_params.outer_radius_mm - app.calib_params.outer_radius_mm).abs() > 0.001;
-            if app.calib_session.coarse_rms_mm.is_some() || radii_differ {
+            let params_differ = (app.calib_gen_params.inner_radius_mm - app.calib_params.inner_radius_mm).abs() > 0.0005
+                || (app.calib_gen_params.outer_radius_mm - app.calib_params.outer_radius_mm).abs() > 0.0005
+                || (app.calib_gen_params.pitch_linear - app.calib_params.pitch_linear).abs() > 1e-8
+                || (app.calib_gen_params.pitch_quadratic - app.calib_params.pitch_quadratic).abs() > 1e-8
+                || (app.calib_gen_params.pitch_cubic - app.calib_params.pitch_cubic).abs() > 1e-8;
+            if app.calib_session.coarse_rms_mm.is_some()
+                || app.calib_session.boundary_rms_mm.is_some()
+                || app.calib_session.fine_rms_mm.is_some()
+                || params_differ
+            {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(format!(
-                            "Радиусы генерации мишени: R_in={:.3}, R_out={:.3} мм",
+                            "Параметры генерации мишени: R_in={:.4}, R_out={:.4} мм",
                             app.calib_gen_params.inner_radius_mm, app.calib_gen_params.outer_radius_mm
                         ))
                         .size(11.0)
                         .color(pal.text_muted),
                     );
-                    if radii_differ
+                    if params_differ
                         && ui
-                            .button("Применить найденные R_in/R_out")
-                            .on_hover_text("Подставить калиброванные в Coarse/Boundary радиусы перед прожигом следующей мишени")
+                            .button("Применить найденные параметры")
+                            .on_hover_text("Подставить калиброванные R_in/R_out и коэффициенты c1..c3 перед прожигом следующей мишени")
                             .clicked()
                     {
-                        app.apply_coarse_radii_to_target();
+                        app.apply_calib_params_to_target();
                     }
                 });
             }
@@ -872,14 +879,23 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                     .color(pal.text_muted),
                                 );
                                 if !app.calib_session.fine_ring_radii_mm.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Обнаружено концентрических колец (CV): {}",
-                                            app.calib_session.fine_ring_radii_mm.len()
-                                        ))
-                                        .size(11.0)
-                                        .color(pal.accent),
-                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Обнаружено концентрических колец (CV): {}",
+                                                app.calib_session.fine_ring_radii_mm.len()
+                                            ))
+                                            .size(11.0)
+                                            .color(pal.accent),
+                                        );
+                                        if ui
+                                            .small_button("Сбросить кольца")
+                                            .on_hover_text("Очистить авто-найденные кольца, если размечаете лучи креста вручную")
+                                            .clicked()
+                                        {
+                                            app.calib_session.fine_ring_radii_mm.clear();
+                                        }
+                                    });
                                 }
                                 if app.calib_fine_arms.is_empty() {
                                     app.calib_fine_arms.push(disc_core::solver::CurveTraceSegment {
@@ -938,33 +954,46 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                         }
 
                         ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if icon_button(ui, AppIcon::Crosshair, "Вычислить калибровку")
-                                .on_hover_text("Решить геометрию и обновить сквозные параметры диска")
+                        if icon_button(ui, AppIcon::Crosshair, "Вычислить калибровку")
+                            .on_hover_text("Решить геометрию и обновить сквозные параметры диска")
+                            .clicked()
+                        {
+                            app.solve_calibration_stage();
+                        }
+                        let (can_apply_next, next_pat, next_btn_label, next_btn_hint) =
+                            match app.calib_session.pattern {
+                                CalibrationPattern::Coarse => (
+                                    app.calib_session.coarse_rms_mm.is_some(),
+                                    CalibrationPattern::Boundary,
+                                    "Применить R_in/R_out и перейти к Boundary",
+                                    "Перенести найденные R_in/R_out в генератор мишени и вернуться к Шагу 1 для прожига Boundary",
+                                ),
+                                CalibrationPattern::Boundary => (
+                                    app.calib_session.boundary_rms_mm.is_some(),
+                                    CalibrationPattern::Fine,
+                                    "Применить R_in/R_out и перейти к Fine",
+                                    "Перенести уточнённые в Boundary радиусы в генератор мишени и вернуться к Шагу 1 для прожига Fine",
+                                ),
+                                CalibrationPattern::Fine => (
+                                    app.calib_session.fine_rms_mm.is_some(),
+                                    CalibrationPattern::Fine,
+                                    "Применить параметры для проверки Fine",
+                                    "Перенести R_in, R_out и c1..c3 в генератор мишени и вернуться к Шагу 1 для контрольного прожига Fine",
+                                ),
+                            };
+                        if can_apply_next {
+                            ui.add_space(6.0);
+                            if next_step_button(ui, pal, true, next_btn_label)
+                                .on_hover_text(next_btn_hint)
                                 .clicked()
                             {
-                                app.solve_calibration_stage();
-                            }
-                            if app.calib_session.pattern == CalibrationPattern::Coarse
-                                && app.calib_session.coarse_rms_mm.is_some()
-                                && next_step_button(
-                                    ui,
-                                    pal,
-                                    true,
-                                    "Применить R_in/R_out и перейти к Boundary/Fine",
-                                )
-                                .on_hover_text(
-                                    "Перенести найденные R_in/R_out в настройки мишени и вернуться к Шагу 1 для прожига Boundary или Fine",
-                                )
-                                .clicked()
-                            {
-                                app.apply_coarse_radii_to_target();
-                                app.calib_session.pattern = CalibrationPattern::Boundary;
+                                app.apply_calib_params_to_target();
+                                app.calib_session.pattern = next_pat;
                                 app.calib_snap_ray = false;
                                 app.calib_show_predicted = false;
                                 app.mode = WorkspaceMode::CalibrationWizard(CalibStage::SetupAndTarget);
                             }
-                        });
+                        }
 
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(&app.calib_status).size(11.5).color(pal.success));

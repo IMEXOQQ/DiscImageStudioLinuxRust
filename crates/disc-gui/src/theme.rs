@@ -554,11 +554,12 @@ pub fn next_step_button(
     };
     let stroke_col = if ready { pal.success } else { pal.border };
     let font_id = egui::FontId::proportional(13.0);
+    let w = ui.available_width().max(180.0);
+    let wrap_w = (w - 34.0).max(120.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font_id, text_col);
-    let w = ui.available_width().max(180.0);
-    let h = 36.0_f32;
+        .layout(label.to_string(), font_id, text_col, wrap_w);
+    let h = (galley.size().y + 16.0).max(36.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
     if ui.is_rect_visible(rect) {
         let hover_boost = if resp.hovered() { 1.1 } else { 1.0 };

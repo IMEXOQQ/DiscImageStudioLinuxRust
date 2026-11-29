@@ -225,7 +225,8 @@ impl CalibrationSampler {
 pub const FINE_RING_STEP_MM: f64 = 4.0;
 pub const FINE_RING_OFFSET_MM: f64 = 1.5;
 pub const FINE_RING_HALF_WIDTH_MM: f64 = 0.55;
-pub const FINE_CROSS_HALF_WIDTH_MM: f64 = 0.60;
+pub const FINE_CROSS_HALF_WIDTH_MM: f64 = 0.85;
+pub const FINE_CROSS_HALF_WIDTH_INNER_MM: f64 = 1.35;
 
 /// Returns nominal concentric ring radii (mm) for the Fine calibration pattern.
 pub fn fine_ring_radii_mm(params: &DiscParameters) -> Vec<f64> {
@@ -245,7 +246,7 @@ pub enum CalibrationPattern {
     Coarse,
     /// Sinusoidal oscillating half-disc boundary (3 periods, +/- 90 deg)
     Boundary,
-    /// Concentric rings every 4 mm + 0/90/180/270 deg radial crosshairs (~1.1-1.2 mm wide)
+    /// Concentric rings every 4 mm (1.1 mm wide) + 0/90/180/270 deg radial crosshairs (~1.7-2.7 mm wide)
     Fine,
 }
 
@@ -385,10 +386,16 @@ fn sample_boundary(x_mm: f64, y_mm: f64, r: f64, params: &DiscParameters) -> boo
     (x_mm * phase.cos() + y_mm * phase.sin()) < 0.0
 }
 
-/// Concentric rings every 4 mm (~1.1 mm wide) + four-arm reference cross (0/90/180/270 deg, ~1.2 mm wide).
+/// Concentric rings every 4 mm (~1.1 mm wide) + four-arm reference cross (0/90/180/270 deg).
+/// Cross arms taper slightly wider toward the inner radius (from ~1.7 mm at R_out to ~2.7 mm at R_in)
+/// while keeping the exact 0/90/180/270 deg centerlines, so strongly sheared spirals stay visible near R_in.
 #[inline]
 fn sample_fine(x_mm: f64, y_mm: f64, r: f64, params: &DiscParameters) -> bool {
-    if x_mm.abs() <= FINE_CROSS_HALF_WIDTH_MM || y_mm.abs() <= FINE_CROSS_HALF_WIDTH_MM {
+    let span = (params.outer_radius_mm - params.inner_radius_mm).max(1.0);
+    let inner_t = ((params.outer_radius_mm - r) / span).clamp(0.0, 1.0);
+    let cross_hw = FINE_CROSS_HALF_WIDTH_MM
+        + inner_t * (FINE_CROSS_HALF_WIDTH_INNER_MM - FINE_CROSS_HALF_WIDTH_MM);
+    if x_mm.abs() <= cross_hw || y_mm.abs() <= cross_hw {
         return true;
     }
 
