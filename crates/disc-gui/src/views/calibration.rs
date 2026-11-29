@@ -706,7 +706,8 @@ fn draw_step3_canvas(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme:
         CalibrationPattern::Coarse => RectifiedCalibTool::CoarseRay {
             snap_ray: app.calib_snap_ray,
             ray_angle_deg: &mut app.calib_ray_angle_deg,
-            band_pts_mm: &mut app.calib_session.band_points,
+            band_edges: &mut app.calib_session.band_edges,
+            active_edge: &mut app.calib_active_band_edge,
             solved_radii_mm: solved_r,
         },
         CalibrationPattern::Boundary => RectifiedCalibTool::BoundaryCurves {
@@ -795,9 +796,35 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                         match app.calib_session.pattern {
                             CalibrationPattern::Coarse => {
                                 ui.checkbox(&mut app.calib_snap_ray, "Держать точки B1..B6 на луче");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Активный край:");
+                                    for e in 0..6 {
+                                        let filled =
+                                            app.calib_session.band_edges.iter().any(|b| b.edge == e);
+                                        let label = if filled {
+                                            format!("B{}*", e + 1)
+                                        } else {
+                                            format!("B{}", e + 1)
+                                        };
+                                        if ui
+                                            .selectable_label(app.calib_active_band_edge == e, label)
+                                            .on_hover_text(match e {
+                                                0 => "B1: внутренняя граница крайней внутренней полосы",
+                                                1 => "B2: внешняя граница крайней внутренней полосы",
+                                                2 => "B3: внутренняя граница средней полосы",
+                                                3 => "B4: внешняя граница средней полосы",
+                                                4 => "B5: внутренняя граница крайней внешней полосы",
+                                                _ => "B6: внешняя граница крайней внешней полосы",
+                                            })
+                                            .clicked()
+                                        {
+                                            app.calib_active_band_edge = e;
+                                        }
+                                    }
+                                });
                                 ui.label(format!(
-                                    "Точек по лучу: {}",
-                                    app.calib_session.band_points.len()
+                                    "Отмечено краёв: {} из 6 (обязательны B1, B2, B5, B6)",
+                                    app.calib_session.band_edges.len()
                                 ));
                                 ui.horizontal_wrapped(|ui| {
                                     if ui.button("Выровнять по лучу").clicked() {
@@ -805,7 +832,8 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                     }
                                     if icon_button(ui, AppIcon::Trash, "Очистить B1..B6").clicked() {
                                         app.push_calib_undo();
-                                        app.calib_session.band_points.clear();
+                                        app.calib_session.band_edges.clear();
+                                        app.calib_active_band_edge = 0;
                                         app.calib_ray_angle_deg = None;
                                     }
                                 });

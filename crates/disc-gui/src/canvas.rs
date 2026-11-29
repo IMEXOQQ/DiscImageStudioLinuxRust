@@ -1,6 +1,6 @@
 use std::f64::consts::PI;
 
-use disc_core::solver::{CircleFit, CurveTraceSegment};
+use disc_core::solver::{BandEdgePoint, CircleFit, CurveTraceSegment};
 use disc_core::ImageLayer;
 use eframe::egui::epaint::{Mesh, Vertex};
 use eframe::egui::{
@@ -812,7 +812,8 @@ pub enum RectifiedCalibTool<'a> {
     CoarseRay {
         snap_ray: bool,
         ray_angle_deg: &'a mut Option<f64>,
-        band_pts_mm: &'a mut Vec<(f64, f64)>,
+        band_edges: &'a mut Vec<BandEdgePoint>,
+        active_edge: &'a mut usize,
         solved_radii_mm: Option<(f64, f64)>,
     },
     BoundaryCurves {
@@ -921,7 +922,8 @@ pub fn draw_rectified_calibration_canvas(
         RectifiedCalibTool::CoarseRay {
             snap_ray,
             ray_angle_deg,
-            band_pts_mm,
+            band_edges,
+            active_edge,
             solved_radii_mm,
         } => {
             if let Some((ri, ro)) = *solved_radii_mm {
@@ -950,10 +952,10 @@ pub fn draw_rectified_calibration_canvas(
                 }
             }
 
-            let hit = |cursor: Pos2, pts: &[(f64, f64)]| -> Option<usize> {
+            let hit = |cursor: Pos2, pts: &[BandEdgePoint]| -> Option<usize> {
                 pts.iter()
                     .enumerate()
-                    .map(|(i, &(x, y))| (i, cursor.distance(mm_to_scr(x, y))))
+                    .map(|(i, b)| (i, cursor.distance(mm_to_scr(b.x_mm, b.y_mm))))
                     .filter(|&(_, d)| d <= 13.0)
                     .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
                     .map(|(i, _)| i)
@@ -961,22 +963,22 @@ pub fn draw_rectified_calibration_canvas(
 
             let hov = state.dragging_idx.map(|d| d.1).or_else(|| {
                 if resp.hovered() {
-                    hover_pos.and_then(|p| hit(p, band_pts_mm))
+                    hover_pos.and_then(|p| hit(p, band_edges))
                 } else {
                     None
                 }
             });
             update_cursor_for_points(ui, &resp, hov.is_some(), state.dragging_idx.is_some());
 
-            for (i, &(xm, ym)) in band_pts_mm.iter().enumerate() {
-                let scr = mm_to_scr(xm, ym);
+            for (i, b) in band_edges.iter().enumerate() {
+                let scr = mm_to_scr(b.x_mm, b.y_mm);
                 let act = hov == Some(i);
                 painter.circle_filled(scr, if act { 6.5 } else { 5.0 }, ARM_COLORS[1]);
                 painter.circle_stroke(scr, 6.5, Stroke::new(1.2_f32, Color32::WHITE));
                 painter.text(
                     scr + Vec2::new(8.0, -6.0),
                     egui::Align2::LEFT_BOTTOM,
-                    format!("B{}", i + 1),
+                    format!("B{}", b.edge + 1),
                     egui::FontId::proportional(11.0),
                     ARM_COLORS[1],
                 );
@@ -1001,7 +1003,7 @@ pub fn draw_rectified_calibration_canvas(
 
             if primary_pressed && resp.hovered() {
                 if let Some(pos) = hover_pos {
-                    if let Some(idx) = hit(pos, band_pts_mm) {
+                    if let Some(idx) = hit(pos, band_edges) {
                         state.dragging_idx = Some((0, idx));
                         state.selected_idx = Some((0, idx));
                         state.pressed_existing = true;
@@ -1016,8 +1018,9 @@ pub fn draw_rectified_calibration_canvas(
                     if let Some(pos) = ui.input(|i| i.pointer.interact_pos().or(hover_pos)) {
                         let (xm, ym) = scr_to_mm(pos);
                         let pt = snap_mm(xm, ym, ray_angle_deg);
-                        if let Some(slot) = band_pts_mm.get_mut(idx) {
-                            *slot = pt;
+                        if let Some(slot) = band_edges.get_mut(idx) {
+                            slot.x_mm = pt.0;
+                            slot.y_mm = pt.1;
                             changed = true;
                         }
                     }
@@ -1032,7 +1035,18 @@ pub fn draw_rectified_calibration_canvas(
                         let r = (xm * xm + ym * ym).sqrt();
                         if r <= physical_outer_mm * 1.05 {
                             let pt = snap_mm(xm, ym, ray_angle_deg);
-                            band_pts_mm.push(pt);
+                            let edge = (**active_edge).min(5);
+                            if let Some(slot) = band_edges.iter_mut().find(|b| b.edge == edge) {
+                                slot.x_mm = pt.0;
+                                slot.y_mm = pt.1;
+                            } else {
+                                band_edges.push(BandEdgePoint { edge, x_mm: pt.0, y_mm: pt.1 });
+                            }
+                            if let Some(next) =
+                                (0..6).find(|e| !band_edges.iter().any(|b| b.edge == *e))
+                            {
+                                **active_edge = next;
+                            }
                             changed = true;
                         }
                     }
@@ -1041,8 +1055,8 @@ pub fn draw_rectified_calibration_canvas(
             }
             if resp.clicked_by(PointerButton::Secondary) {
                 if let Some(pos) = resp.interact_pointer_pos() {
-                    if let Some(idx) = hit(pos, band_pts_mm) {
-                        band_pts_mm.remove(idx);
+                    if let Some(idx) = hit(pos, band_edges) {
+                        band_edges.remove(idx);
                         changed = true;
                     }
                 }
@@ -1051,7 +1065,7 @@ pub fn draw_rectified_calibration_canvas(
             painter.text(
                 rect.left_bottom() + Vec2::new(10.0, -7.0),
                 egui::Align2::LEFT_BOTTOM,
-                "Режим Coarse: клик в любую точку ставит границу по лучу • ЛКМ по точке: двигать • ПКМ: удалить",
+                "Режим Coarse: клик ставит границу выбранного края B1..B6 по лучу • ЛКМ по точке: двигать • ПКМ: удалить",
                 egui::FontId::proportional(11.0),
                 pal.text_muted,
             );

@@ -72,7 +72,8 @@ fn test_coarse_band_radii_solver() {
         .collect();
 
     let base = DiscParameters::default_dvd();
-    let res = solve_radii_from_coarse_bands(&radii, &base).unwrap();
+    let edges: Vec<(usize, f64)> = radii.iter().enumerate().map(|(i, &rv)| (i, rv)).collect();
+    let res = solve_radii_from_coarse_bands(&edges, &base).unwrap();
     assert!((res.inner_radius_mm - true_in).abs() < 1e-4);
     assert!((res.outer_radius_mm - true_out).abs() < 1e-4);
     assert!((res.updated_params.inner_radius_mm - true_in).abs() < 1e-4);
@@ -156,10 +157,10 @@ fn test_boundary_curve_fitter_and_fine_cross_curve_fitter() {
         .enumerate()
         .map(|(i, pts)| CurveTraceSegment {
             id: i,
-            points_mm: pts.iter().take(30).copied().collect(),
+            points_mm: pts.clone(),
         })
         .collect();
-    let res_b = fit_boundary_curves(&segs_b, &gen_p, 0.05).unwrap();
+    let res_b = fit_boundary_curves(&segs_b, &gen_p, 0.02).unwrap();
     assert!(
         (res_b.updated_params.inner_radius_mm - true_p.inner_radius_mm).abs() < 0.01,
         "Boundary R_in got {} vs {}",
@@ -330,7 +331,7 @@ fn test_cv_auto_calibration_synthetic_distorted_disc() {
         auto_trace_pattern_curves(&rect_rgba, rect_dim, 62.0, &gen_p, CalibrationPattern::Boundary)
             .unwrap();
     assert_eq!(traced.curve_segments.len(), 2);
-    let fit = fit_boundary_curves(&traced.curve_segments, &gen_p, 0.35).unwrap();
+    let fit = fit_boundary_curves(&traced.curve_segments, &gen_p, 0.02).unwrap();
     assert!(
         (fit.updated_params.inner_radius_mm - gen_p.inner_radius_mm).abs() < 0.8,
         "CV Boundary R_in={} vs {}",
@@ -415,11 +416,11 @@ fn test_coarse_boundary_fine_pipeline_with_prior() {
         .enumerate()
         .map(|(i, pts)| CurveTraceSegment {
             id: i,
-            points_mm: pts.iter().take(45).copied().collect(),
+            points_mm: pts.clone(),
         })
         .collect();
 
-    let b_fit = fit_boundary_curves_with_prior(&b_segs, &gen_p, Some(&prior_p), 0.10).unwrap();
+    let b_fit = fit_boundary_curves_with_prior(&b_segs, &gen_p, Some(&prior_p), 0.02).unwrap();
     assert!(
         (b_fit.updated_params.inner_radius_mm - true_radii_p.inner_radius_mm).abs() < 0.02,
         "Boundary with prior failed to stay locked onto true_radii_p: got {} vs {}",
@@ -526,7 +527,9 @@ fn test_full_iso_calibration_roundtrip_coarse_anglesweep_boundary_fine() {
             .map(|(x, y)| x.hypot(*y))
             .collect();
         edge_radii.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let coarse_fit = solve_radii_from_coarse_bands(&edge_radii, &gen_p).unwrap();
+        let coarse_edges: Vec<(usize, f64)> =
+            edge_radii.iter().enumerate().map(|(i, &rv)| (i, rv)).collect();
+        let coarse_fit = solve_radii_from_coarse_bands(&coarse_edges, &gen_p).unwrap();
         assert!(
             (coarse_fit.inner_radius_mm - true_p.inner_radius_mm).abs() < 0.25,
             "Coarse cw={cw} R_in mismatch: got {} vs {}",

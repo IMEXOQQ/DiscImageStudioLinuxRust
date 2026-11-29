@@ -149,7 +149,9 @@ impl PhotoRectification {
         let w_max = (src_w - 1) as f64;
         let h_max = (src_h - 1) as f64;
 
-        let mut out = vec![0u8; out_dim * out_dim * 4];
+        // C# CalibrationPhotoService parity: out-of-disc and unmapped pixels are opaque
+        // WHITE, not transparent black — auto-trace gradient polarity at the rim depends on it.
+        let mut out = vec![255u8; out_dim * out_dim * 4];
         out.par_chunks_mut(out_dim * 4)
             .enumerate()
             .for_each(|(py, row)| {
@@ -158,10 +160,6 @@ impl PhotoRectification {
                     let x_mm = ((px as f64) + 0.5) * step - canvas_radius_mm;
                     let idx = px * 4;
                     if x_mm * x_mm + y_mm * y_mm > r2_limit {
-                        row[idx] = 0;
-                        row[idx + 1] = 0;
-                        row[idx + 2] = 0;
-                        row[idx + 3] = 0;
                         continue;
                     }
                     let denom = inv[6] * x_mm + inv[7] * y_mm + inv[8];
@@ -448,8 +446,18 @@ pub fn rectify_disc_photo(
         ));
     }
 
-    let (outer_rms_px, _outer_max_px) = residual_on_projected_circle(outer_pixels, &rect, physical_outer_radius_mm)?;
-    let (hole_rms_px, _hole_max_px) = residual_on_projected_circle(hole_pixels, &rect, physical_hole_radius_mm)?;
+    let (outer_rms_px, outer_max_px) = residual_on_projected_circle(outer_pixels, &rect, physical_outer_radius_mm)?;
+    let (hole_rms_px, hole_max_px) = residual_on_projected_circle(hole_pixels, &rect, physical_hole_radius_mm)?;
+
+    // C#-parity acceptance gate (CalibrationPhotoRectifier): a rectification that cannot
+    // fit both physical circles simultaneously must fail, not silently proceed.
+    let tolerance = 2.0_f64.max(source_scale * 0.006);
+    if outer_rms_px > tolerance || hole_rms_px > tolerance || outer_max_px.max(hole_max_px) > tolerance * 3.0 {
+        return Err(DiscError::InvalidGeometry(format!(
+            "Две физические окружности не согласуются одновременно: ошибка внешнего края {:.2} px, отверстия {:.2} px. Проверьте разметку отверстия, внешнего края и размер диска.",
+            outer_rms_px, hole_rms_px
+        )));
+    }
 
     Ok(PhotoRectification {
         source_to_disc: proj_m,
@@ -774,33 +782,86 @@ pub struct CoarseAngleSweepResult {
     pub updated_params: DiscParameters,
 }
 
+/// One measured Coarse band edge. `edge` is the radius-ascending slot 0..5
+/// (B1 inner, B1 outer, B2 inner, B2 outer, B3 inner, B3 outer); coordinates in rectified mm.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BandEdgePoint {
+    pub edge: usize,
+    pub x_mm: f64,
+    pub y_mm: f64,
+}
+
+impl BandEdgePoint {
+    pub fn radius_mm(&self) -> f64 {
+        self.x_mm.hypot(self.y_mm)
+    }
+}
+
 /// Fits inner_radius_mm and outer_radius_mm from measured radial edges of the 3 Coarse bands
 /// ([3.5%, 17.0%, 30.5%, 51.0%, 70.5%, 95.5%]) using C#-parity nonlinear Gauss-Newton against
 /// exact `DiscGeometry::at_progress(q)` (forcing zero cubic pitch during Coarse per `ParametersForGeometry`).
+/// Each observation is keyed by its edge slot (C# `HasRequiredWideBandEdges` / `WideEdgeProgress`):
+/// partial sets must include both edges of the innermost and outermost bands.
 pub fn solve_radii_from_coarse_bands(
-    measured_radii_mm: &[f64],
+    measured_edges: &[(usize, f64)],
     base_params: &DiscParameters,
 ) -> Result<CoarseFitResult> {
-    let n = measured_radii_mm.len().min(COARSE_BAND_EDGES.len());
-    if n < 2 {
+    if measured_edges.len() < 4 {
         return Err(DiscError::InvalidGeometry(
-            "Требуется минимум 2 измеренных радиуса границ полос для расчёта R_in и R_out".into(),
+            "Требуется минимум 4 края: внутренняя и внешняя границы полос B1 и B3".into(),
         ));
     }
-    let coarse_base = params_for_coarse_geometry(base_params);
-    let edge_progress = coarse_band_edge_progress(&coarse_base);
-    let p = &edge_progress[..n];
-    let r = &measured_radii_mm[..n];
-    for i in 0..n {
-        if !r[i].is_finite() || r[i] <= 7.5 || r[i] > 60.5 {
+    let mut obs: Vec<(usize, f64)> = measured_edges.to_vec();
+    for &(e, rv) in &obs {
+        if e >= COARSE_BAND_EDGES.len() {
+            return Err(DiscError::InvalidGeometry(
+                "Неверный номер края полосы (ожидается B1..B6)".into(),
+            ));
+        }
+        if !rv.is_finite() || rv <= 7.5 || rv > 60.5 {
             return Err(DiscError::InvalidGeometry(
                 "Измеренный радиус границы полосы должен находиться между 7.5 и 60 мм".into(),
             ));
         }
-        if i > 0 && r[i] <= r[i - 1] {
+    }
+    obs.sort_by_key(|&(e, _)| e);
+    if obs.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err(DiscError::InvalidGeometry(
+            "Каждый край B1..B6 может быть измерен только один раз".into(),
+        ));
+    }
+    let has_edge = |e: usize| obs.iter().any(|&(ee, _)| ee == e);
+    if !(has_edge(0) && has_edge(1) && has_edge(4) && has_edge(5)) {
+        return Err(DiscError::InvalidGeometry(
+            "Отметьте внутреннюю и внешнюю границы крайней внутренней (B1) и крайней внешней (B3) полос".into(),
+        ));
+    }
+    let coarse_base = params_for_coarse_geometry(base_params);
+    let edge_progress = coarse_band_edge_progress(&coarse_base);
+    let p: Vec<f64> = obs.iter().map(|&(e, _)| edge_progress[e]).collect();
+    let r: Vec<f64> = obs.iter().map(|&(_, rv)| rv).collect();
+    let n = obs.len();
+    for i in 1..n {
+        if r[i] <= r[i - 1] {
             return Err(DiscError::InvalidGeometry(
                 "Радиусы границ полос B1..B6 должны строго возрастать от центра к краю".into(),
             ));
+        }
+    }
+
+    // C#-parity interior-consistency gate (CalibrationRingFitter): every interior edge must
+    // agree within 0.40 mm with the squared-radius interpolation of the extreme edges.
+    if n >= 3 {
+        let (q0, q1) = (p[0], p[n - 1]);
+        let (r0, r1) = (r[0], r[n - 1]);
+        for i in 1..n - 1 {
+            let frac = (p[i] - q0) / (q1 - q0);
+            let predicted = ((1.0 - frac) * r0 * r0 + frac * r1 * r1).sqrt();
+            if (r[i] - predicted).abs() > 0.40 {
+                return Err(DiscError::InvalidGeometry(
+                    "Промежуточная граница расходится с положением, вычисленным по крайним границам, более чем на 0.40 мм — проверьте номера полос и выборку краёв.".into(),
+                ));
+            }
         }
     }
 
@@ -843,6 +904,12 @@ pub fn solve_radii_from_coarse_bands(
         Some(out)
     };
 
+    let invalid_fit = || {
+        DiscError::InvalidGeometry(
+            "Не удаётся подобрать допустимые радиусы по измеренным границам — проверьте выбранные края полос.".into(),
+        )
+    };
+
     let Some(mut res) = residuals(&cand) else {
         return Err(DiscError::InvalidGeometry("Исходные параметры геометрии недействительны".into()));
     };
@@ -877,12 +944,15 @@ pub fn solve_radii_from_coarse_bands(
         }
         let det = aa * bb - ab * ab;
         if !det.is_finite() || det <= 1e-12 * aa * bb {
-            break;
+            return Err(invalid_fit());
         }
         let inner_step = (ab * br - bb * ar) / det;
         let outer_step = (ab * ar - aa * br) / det;
         let largest = inner_step.abs().max(outer_step.abs());
-        if !largest.is_finite() || largest < 1e-8 {
+        if !largest.is_finite() {
+            return Err(invalid_fit());
+        }
+        if largest < 1e-8 {
             break;
         }
         let mut improved = false;
@@ -910,7 +980,12 @@ pub fn solve_radii_from_coarse_bands(
             frac *= 0.5;
         }
         if !improved {
-            break;
+            // Noisy measurements have a nonzero minimum: a few-nanometre step whose cost
+            // difference rounds away is convergence, anything larger is a stalled fit.
+            if largest < 1e-5 {
+                break;
+            }
+            return Err(invalid_fit());
         }
     }
 
@@ -955,7 +1030,13 @@ pub fn read_coarse_angle_sweep(
         ));
     }
     let coarse_p = params_for_coarse_geometry(gen_params);
-    let radial = solve_radii_from_coarse_bands(observed_band_radii_mm, &coarse_p)?;
+    let edges: Vec<(usize, f64)> = observed_band_radii_mm
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(i, &rv)| (i, rv))
+        .collect();
+    let radial = solve_radii_from_coarse_bands(&edges, &coarse_p)?;
     let stations = CoarseAngleSweepStation::build_all(&coarse_p).ok_or_else(|| {
         DiscError::InvalidGeometry("Параметры диска не поддерживают AngleSweep".into())
     })?;
@@ -1584,6 +1665,9 @@ pub struct CurveTraceSegment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurveFitResult {
+    /// C#-parity `Succeeded`: false means the fit is diagnostic only and its parameters
+    /// must NOT be applied or propagated to later calibration stages.
+    pub succeeded: bool,
     pub updated_params: DiscParameters,
     pub rotation_rad: f64,
     pub rms_error_mm: f64,
@@ -1668,6 +1752,7 @@ pub fn predict_fine_ring_radii(
         .collect()
 }
 
+#[derive(Clone)]
 struct PhaseDatum {
     group: usize,
     arm_offset: f64,
@@ -1677,10 +1762,122 @@ struct PhaseDatum {
     weight: f64,
 }
 
-fn prepare_curve_data(segments: &[CurveTraceSegment], pattern: CalibrationPattern) -> Result<(Vec<PhaseDatum>, usize)> {
+struct PreparedCurveData {
+    data: Vec<PhaseDatum>,
+    group_count: usize,
+    independent_regions: usize,
+}
+
+/// C# `CalibrationBoundaryFitter.LocalScale`: local quadratic tangent over the 5
+/// nearest-by-radius observations, so a visible S-extremum keeps a radial tangent.
+fn boundary_local_scale(radii: &[f64], angles: &[f64], index: usize) -> f64 {
+    let mut nearby: Vec<usize> = (0..radii.len()).collect();
+    nearby.sort_by(|&a, &b| {
+        (radii[a] - radii[index])
+            .abs()
+            .partial_cmp(&(radii[b] - radii[index]).abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    nearby.truncate(5);
+    let n = nearby.len() as f64;
+    let mean_r = nearby.iter().map(|&i| radii[i]).sum::<f64>() / n;
+    let mean_a = nearby.iter().map(|&i| angles[i]).sum::<f64>() / n;
+    let (mut xx, mut xxx, mut xxxx, mut xy, mut xxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for &i in &nearby {
+        let x = radii[i] - mean_r;
+        let y = angles[i] - mean_a;
+        let x2 = x * x;
+        xx += x2;
+        xxx += x2 * x;
+        xxxx += x2 * x2;
+        xy += x * y;
+        xxy += x2 * y;
+    }
+    let curv_var = xxxx - xx * xx / n;
+    let det = xx * curv_var - xxx * xxx;
+    let mut slope = xy / xx.max(1e-15);
+    if det > (1e-20_f64).max(xx * curv_var * 1e-8) {
+        let linear = (xy * curv_var - xxy * xxx) / det;
+        let quadratic = (xx * xxy - xy * xxx) / det;
+        slope = linear + 2.0 * quadratic * (radii[index] - mean_r);
+    }
+    (radii[index] / (1.0 + radii[index] * radii[index] * slope * slope).sqrt()).max(0.025)
+}
+
+/// C# `IndependentWeights`: overlapping traces merge into one region and share weight,
+/// so re-tracing the same radial interval never creates independent winding evidence.
+fn boundary_independent_weights(data: &mut [PhaseDatum], group_count: usize) -> usize {
+    let mut low = vec![f64::INFINITY; group_count];
+    let mut high = vec![f64::NEG_INFINITY; group_count];
+    let mut counts = vec![0usize; group_count];
+    for d in data.iter() {
+        low[d.group] = low[d.group].min(d.r);
+        high[d.group] = high[d.group].max(d.r);
+        counts[d.group] += 1;
+    }
+    let mut parent: Vec<usize> = (0..group_count).collect();
+    fn root(parent: &mut Vec<usize>, mut i: usize) -> usize {
+        while parent[i] != i {
+            i = parent[i];
+        }
+        i
+    }
+    for a in 0..group_count {
+        for b in (a + 1)..group_count {
+            let overlap = high[a].min(high[b]) - low[a].max(low[b]);
+            if overlap > 0.25 * (high[a] - low[a]).min(high[b] - low[b]) {
+                let rb = root(&mut parent, b);
+                let ra = root(&mut parent, a);
+                parent[rb] = ra;
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..group_count).map(|i| root(&mut parent, i)).collect();
+    let mut region_sizes = std::collections::HashMap::new();
+    for &r in &roots {
+        *region_sizes.entry(r).or_insert(0usize) += 1;
+    }
+    let region_count = region_sizes.len();
+    let mut group_weight = vec![0.0; group_count];
+    for g in 0..group_count {
+        group_weight[g] =
+            1.0 / ((region_count * region_sizes[&roots[g]] * counts[g].max(1)) as f64);
+    }
+    for d in data.iter_mut() {
+        d.weight = group_weight[d.group];
+    }
+    region_count
+}
+
+/// C# `EffectivePointCount`: nearby re-clicks (<= 0.2 mm) are correlated observations;
+/// confidence must not grow when the same clicks are repeated under new segment IDs.
+fn effective_point_count(data: &[PhaseDatum]) -> f64 {
+    let mut clusters: Vec<(f64, f64, f64)> = Vec::new();
+    for d in data {
+        let x = d.r * d.theta.cos();
+        let y = d.r * d.theta.sin();
+        if let Some(c) = clusters
+            .iter_mut()
+            .find(|(cx, cy, _)| (cx - x) * (cx - x) + (cy - y) * (cy - y) <= 0.2 * 0.2)
+        {
+            c.2 += d.weight;
+        } else {
+            clusters.push((x, y, d.weight));
+        }
+    }
+    let sq: f64 = clusters.iter().map(|(_, _, w)| w * w).sum();
+    1.0 / sq.max(1e-18)
+}
+
+fn prepare_curve_data(
+    segments: &[CurveTraceSegment],
+    pattern: CalibrationPattern,
+    gen_params: &DiscParameters,
+) -> Result<PreparedCurveData> {
+    let band = (gen_params.outer_radius_mm - gen_params.inner_radius_mm).max(1e-6);
     let mut non_empty: Vec<&CurveTraceSegment> = segments
         .iter()
-        .filter(|s| s.points_mm.len() >= 2)
+        .filter(|s| !s.points_mm.is_empty())
         .collect();
     if non_empty.is_empty() {
         return Err(DiscError::InvalidGeometry(
@@ -1690,35 +1887,205 @@ fn prepare_curve_data(segments: &[CurveTraceSegment], pattern: CalibrationPatter
     non_empty.sort_by_key(|s| s.id);
 
     let mut data = Vec::new();
-    for (g_idx, seg) in non_empty.iter().enumerate() {
-        let mut pts: Vec<(f64, f64)> = seg
-            .points_mm
+    let mut independent_regions = non_empty.len();
+    let continuous_count;
+    let extended_input;
+
+    if pattern == CalibrationPattern::Boundary {
+        // C# Prepare: distinct points, >= 3 per segment, radial order, half-turn gap rejection.
+        let mut seg_pts: Vec<Vec<(f64, f64)>> = Vec::with_capacity(non_empty.len());
+        for seg in &non_empty {
+            let mut pts: Vec<(f64, f64)> = Vec::new();
+            for &(x, y) in &seg.points_mm {
+                if x.is_finite() && y.is_finite() && (x * x + y * y) > 0.01 && !pts.contains(&(x, y)) {
+                    pts.push((x, y));
+                }
+            }
+            if pts.len() < 3 {
+                return Err(DiscError::InvalidGeometry(
+                    "Каждый фрагмент границы должен содержать минимум 3 различные точки — распределите точки вдоль одной границы.".into(),
+                ));
+            }
+            seg_pts.push(pts);
+        }
+        let spans: Vec<f64> = seg_pts
             .iter()
-            .copied()
-            .filter(|&(x, y)| x.is_finite() && y.is_finite() && (x * x + y * y) > 1.0)
+            .map(|pts| {
+                let rs: Vec<f64> = pts.iter().map(|&(x, y)| x.hypot(y)).collect();
+                rs.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                    - rs.iter().copied().fold(f64::INFINITY, f64::min)
+            })
             .collect();
-        pts.sort_by(|a, b| {
-            let ra = a.0 * a.0 + a.1 * a.1;
-            let rb = b.0 * b.0 + b.1 * b.1;
-            ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+        let extended: Vec<usize> = (0..seg_pts.len())
+            .filter(|&i| seg_pts[i].len() >= 6 && spans[i] >= band * 0.10)
+            .collect();
+        continuous_count = (0..seg_pts.len())
+            .filter(|&i| seg_pts[i].len() >= 6 && spans[i] >= band * 0.55)
+            .count();
+        extended_input = extended.iter().any(|&a| {
+            extended.iter().any(|&b| {
+                if a == b {
+                    return false;
+                }
+                let ra: Vec<f64> = seg_pts[a].iter().map(|&(x, y)| x.hypot(y)).collect();
+                let rb: Vec<f64> = seg_pts[b].iter().map(|&(x, y)| x.hypot(y)).collect();
+                ra.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                    <= rb.iter().copied().fold(f64::INFINITY, f64::min)
+                    || rb.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                        <= ra.iter().copied().fold(f64::INFINITY, f64::min)
+            })
         });
+        if continuous_count == 0 && !extended_input && seg_pts.len() < 4 {
+            return Err(DiscError::InvalidGeometry(
+                "Когда граница видна непрерывно, отметьте >= 6 точек с охватом 55% радиуса; либо две длинные границы по 10% охвата (>= 6 точек каждая); либо минимум 4 коротких фрагмента по 3 точки.".into(),
+            ));
+        }
+
+        for (g_idx, pts0) in seg_pts.iter().enumerate() {
+            let mut pts = pts0.clone();
+            pts.sort_by(|a, b| {
+                let ra = a.0.hypot(a.1);
+                let rb = b.0.hypot(b.1);
+                ra.partial_cmp(&rb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                    .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            let radii: Vec<f64> = pts.iter().map(|&(x, y)| x.hypot(y)).collect();
+            let arm_offset = -PI * 0.5;
+            let mut angles = Vec::with_capacity(pts.len());
+            angles.push(pts[0].1.atan2(pts[0].0) - arm_offset);
+            for i in 1..pts.len() {
+                let change = normalize_angle(
+                    pts[i].1.atan2(pts[i].0) - pts[i - 1].1.atan2(pts[i - 1].0),
+                );
+                if change.abs() > PI * 0.95 {
+                    return Err(DiscError::InvalidGeometry(
+                        "Между точками границы пропуск почти в пол-оборота — добавьте точки на видимом участке или начните новый фрагмент.".into(),
+                    ));
+                }
+                angles.push(angles[i - 1] + change);
+            }
+            let mean_r = radii.iter().sum::<f64>() / radii.len() as f64;
+            let mean_a = angles.iter().sum::<f64>() / angles.len() as f64;
+            let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+            for i in 0..pts.len() {
+                let x = radii[i] - mean_r;
+                let y = mean_r * (angles[i] - mean_a);
+                xx += x * x;
+                xy += x * y;
+                yy += y * y;
+            }
+            let span = radii[radii.len() - 1] - radii[0];
+            if span < 0.03 || ((xx + yy) / pts.len() as f64).sqrt() < 0.3 {
+                return Err(DiscError::InvalidGeometry(
+                    "Фрагмент слишком короткий для определения направления границы — разнесите точки дальше.".into(),
+                ));
+            }
+            let tangent = 0.5 * (2.0 * xy).atan2(xx - yy);
+            let whole_scale = (mean_r * tangent.cos().abs()).max(0.025);
+            let use_local = pts.len() >= 6 && span >= 1.0;
+            let n = pts.len();
+            for i in 0..n {
+                let scale = if use_local {
+                    boundary_local_scale(&radii, &angles, i)
+                } else {
+                    whole_scale
+                };
+                data.push(PhaseDatum {
+                    group: g_idx,
+                    arm_offset,
+                    r: radii[i],
+                    theta: angles[i],
+                    ang_scale: scale,
+                    weight: 1.0 / ((seg_pts.len() * n) as f64),
+                });
+            }
+        }
+        independent_regions = boundary_independent_weights(&mut data, seg_pts.len());
+        let group_count = seg_pts.len();
+        if continuous_count == 0 {
+            let mut centers: Vec<f64> = (0..group_count)
+                .map(|g| {
+                    let rs: Vec<f64> = data.iter().filter(|d| d.group == g).map(|d| d.r).collect();
+                    rs.iter().sum::<f64>() / rs.len() as f64
+                })
+                .collect();
+            centers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut separate = 1;
+            let mut prev = centers[0];
+            for &c in centers.iter().skip(1) {
+                if c - prev >= 0.5 {
+                    separate += 1;
+                    prev = c;
+                }
+            }
+            if !extended_input && separate < 4 {
+                return Err(DiscError::InvalidGeometry(
+                    "Фрагменты сосредоточены на нескольких близких радиусах — отметьте границу минимум в 4 разных радиальных позициях.".into(),
+                ));
+            }
+            if independent_regions < if extended_input { 2 } else { 4 } {
+                return Err(DiscError::InvalidGeometry(
+                    "Фрагменты перекрывают один и тот же радиальный диапазон — отметьте минимум 4 неперекрывающихся участка границы.".into(),
+                ));
+            }
+        }
+        let min_r = data.iter().map(|d| d.r).fold(f64::INFINITY, f64::min);
+        let max_r = data.iter().map(|d| d.r).fold(f64::NEG_INFINITY, f64::max);
+        if (max_r - min_r) / band < 0.55 {
+            return Err(DiscError::InvalidGeometry(
+                "Фрагменты границы должны покрывать минимум 55% диапазона радиусов рисунка — добавьте участки ближе к внутреннему и внешнему краю.".into(),
+            ));
+        }
+        return Ok(PreparedCurveData {
+            data,
+            group_count,
+            independent_regions,
+        });
+    }
+
+    // Fine (C# CalibrationCrossFitter.Prepare): user order preserved, inward regression and
+    // near-half-turn gaps rejected. Arm identity is resolved by the 4-fold symmetry folding
+    // in eval_curve_model (label-free workflow), so all traces share the nominal arm-0 offset.
+    for (g_idx, seg) in non_empty.iter().enumerate() {
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        for &(x, y) in &seg.points_mm {
+            if x.is_finite() && y.is_finite() && (x * x + y * y) > 1.0 {
+                if pts.last() != Some(&(x, y)) {
+                    pts.push((x, y));
+                }
+            }
+        }
         if pts.len() < 2 {
             continue;
         }
-        // Nominal arm offset: -PI/2 matches arm 0 for both Boundary (2-fold) and Fine (4-fold cross).
-        // Arbitrary curve IDs and fragments resolve automatically via symmetry_arms modulo period!
-        let arm_offset = match pattern {
-            CalibrationPattern::Fine | CalibrationPattern::Boundary => -PI * 0.5,
-            CalibrationPattern::Coarse => 0.0,
-        };
-        let radii: Vec<f64> = pts.iter().map(|&(x, y)| (x * x + y * y).sqrt()).collect();
+        let radii: Vec<f64> = pts.iter().map(|&(x, y)| x.hypot(y)).collect();
+        let raw: Vec<f64> = pts.iter().map(|&(x, y)| y.atan2(x)).collect();
+        // Resolve the arm (0..3) from the mean traced direction minus the predicted arm
+        // direction (rotation + spiral deflection), so large pitch deflection cannot shift
+        // a fragment into a neighbouring arm. Without a hint this canonicalizes rotation
+        // into (-PI/4, PI/4]; the physical PI/2 symmetry is absorbed by the free rotation.
+        let arm_offset = -PI * 0.5;
         let mut angles = Vec::with_capacity(pts.len());
-        let a0 = pts[0].1.atan2(pts[0].0) - arm_offset;
-        angles.push(a0);
+        angles.push(raw[0] - arm_offset);
         for i in 1..pts.len() {
-            let cur = pts[i].1.atan2(pts[i].0) - arm_offset;
-            let diff = normalize_angle(cur - angles[i - 1]);
-            angles.push(angles[i - 1] + diff);
+            if radii[i] < radii[i - 1] - (0.1_f64).max(band * 0.005) {
+                return Err(DiscError::InvalidGeometry(
+                    "Кривая заметно идёт внутрь — отмечайте точки одной линии от центра к краю.".into(),
+                ));
+            }
+            let change = normalize_angle(raw[i] - raw[i - 1]);
+            if change.abs() > PI * 0.995 {
+                return Err(DiscError::InvalidGeometry(
+                    "Поворот между соседними точками близок к полу-обороту — добавьте точки вдоль реальной кривой между ними.".into(),
+                ));
+            }
+            angles.push(angles[i - 1] + change);
+        }
+        let span = radii[radii.len() - 1] - radii[0];
+        if span < band * 0.02 {
+            continue;
         }
         let mut w_raw = Vec::with_capacity(pts.len());
         let mut w_raw_sum = 0.0;
@@ -1757,19 +2124,23 @@ fn prepare_curve_data(segments: &[CurveTraceSegment], pattern: CalibrationPatter
         }
     }
 
-    if data.len() < 4 {
+    if data.len() < 6 {
         return Err(DiscError::InvalidGeometry(
-            "Требуется минимум 4 точки вдоль кривых для расчёта геометрии.".into(),
+            "Требуется минимум 6 точек вдоль лучей креста для расчёта геометрии.".into(),
         ));
     }
     let min_r = data.iter().map(|d| d.r).fold(f64::INFINITY, f64::min);
     let max_r = data.iter().map(|d| d.r).fold(f64::NEG_INFINITY, f64::max);
-    if max_r - min_r < 2.0 {
+    if (max_r - min_r) / band < 0.18 {
         return Err(DiscError::InvalidGeometry(
-            "Разметьте кривую шире по радиусу (минимум 2 мм охвата от внутреннего к внешнему краю).".into(),
+            "Лучи креста должны покрывать минимум 18% диапазона радиусов — продлите разметку от центра к краю.".into(),
         ));
     }
-    Ok((data, non_empty.len()))
+    Ok(PreparedCurveData {
+        data,
+        group_count: non_empty.len(),
+        independent_regions,
+    })
 }
 
 struct CurveEval {
@@ -1894,7 +2265,7 @@ pub fn fit_boundary_curves_with_prior(
         gen_params,
         prior_params,
         CalibrationPattern::Boundary,
-        radius_range_mm.clamp(0.005, 1.5),
+        radius_range_mm,
         false,
         2,
     )
@@ -1920,12 +2291,16 @@ pub fn fit_fine_cross_curves_with_prior(
     radius_range_mm: f64,
     fit_cubic: bool,
 ) -> Result<CurveFitResult> {
+    // Rust's label-free flexible Fine workflow resolves the 4-fold arm symmetry by
+    // folding mod π/2 (C# uses explicit per-trace ArmIndex from the UI). Within-trace
+    // winding is preserved by 2π unwrapping in prepare_curve_data; competing wrong-turn
+    // wells are detected below and BLOCK application (succeeded = false).
     fit_curve_radii_and_pitch(
         arms,
         gen_params,
         prior_params,
         CalibrationPattern::Fine,
-        radius_range_mm.clamp(0.005, 3.0),
+        radius_range_mm.clamp(0.005, 5.0),
         fit_cubic,
         4,
     )
@@ -1977,6 +2352,7 @@ pub fn fit_fine_curves_and_rings_with_prior(
     if !has_arms {
         if let Some(rf) = ring_prior {
             return Ok(CurveFitResult {
+                succeeded: true,
                 updated_params: rf.updated_params.clone(),
                 rotation_rad: 0.0,
                 rms_error_mm: rf.rms_error_mm,
@@ -2006,7 +2382,26 @@ fn fit_curve_radii_and_pitch(
     fit_cubic: bool,
     symmetry_arms: usize,
 ) -> Result<CurveFitResult> {
-    let (data, group_count) = prepare_curve_data(segments, pattern)?;
+    if pattern == CalibrationPattern::Boundary && base_range_mm > 0.05 + 1e-9 {
+        return Err(DiscError::InvalidGeometry(
+            "Диапазон поиска Boundary не может превышать ±0.05 мм — сначала выполните калибровку Coarse.".into(),
+        ));
+    }
+    let prep = prepare_curve_data(segments, pattern, gen_params)?;
+    fit_curve_prepared(&prep, gen_params, prior_params, pattern, base_range_mm, fit_cubic, symmetry_arms)
+}
+
+fn fit_curve_prepared(
+    prep: &PreparedCurveData,
+    gen_params: &DiscParameters,
+    prior_params: Option<&DiscParameters>,
+    pattern: CalibrationPattern,
+    base_range_mm: f64,
+    fit_cubic: bool,
+    symmetry_arms: usize,
+) -> Result<CurveFitResult> {
+    let data = prep.data.clone();
+    let group_count = prep.group_count;
     let gen_geom = DiscGeometry::new(gen_params)?;
     let delta_mm = if pattern == CalibrationPattern::Boundary { 0.15 } else { 0.5 };
 
@@ -2014,20 +2409,25 @@ fn fit_curve_radii_and_pitch(
         .filter(|p| p.validate().is_ok())
         .unwrap_or(gen_params);
 
-    // 1. Multi-start 2D grid search over (R_in, R_out) with widening if near boundary
+    // 1. Multi-start 2D grid search over (R_in, R_out) with widening if near boundary.
+    // C# parity: the written pitch profile (gen_params) is preserved; only radii are free
+    // until the optional cubic Fine step.
     let mut best_vec = [
         seed_src.inner_radius_mm,
         seed_src.outer_radius_mm,
-        seed_src.pitch_linear,
-        seed_src.pitch_quadratic,
-        seed_src.pitch_cubic,
+        gen_params.pitch_linear,
+        gen_params.pitch_quadratic,
+        gen_params.pitch_cubic,
     ];
+    let mut seed_cand = gen_params.clone();
+    seed_cand.inner_radius_mm = seed_src.inner_radius_mm;
+    seed_cand.outer_radius_mm = seed_src.outer_radius_mm;
     let mut best_eval = eval_curve_model(
         &data,
         group_count,
         &gen_geom,
         gen_params,
-        seed_src,
+        &seed_cand,
         pattern,
         symmetry_arms,
         delta_mm,
@@ -2037,7 +2437,7 @@ fn fit_curve_radii_and_pitch(
     let mut seeds: Vec<([f64; 5], f64)> = Vec::new();
     if pattern == CalibrationPattern::Fine {
         for (ri_s, ro_s) in estimate_cross_shape_seeds(&data, group_count, &gen_geom, gen_params) {
-            let mut cand = seed_src.clone();
+            let mut cand = gen_params.clone();
             cand.inner_radius_mm = ri_s.clamp(16.0, 38.0);
             cand.outer_radius_mm = ro_s.clamp(cand.inner_radius_mm + 10.0, 60.0);
             if let Some(ev) = eval_curve_model(
@@ -2062,9 +2462,10 @@ fn fit_curve_radii_and_pitch(
     let mut search_range = base_range_mm;
     let center_seed_in = seed_src.inner_radius_mm;
     let center_seed_out = seed_src.outer_radius_mm;
+    // C# CalibrationViewModel auto-range ladder with a FIXED search center.
     let mut attempt_ranges: Vec<f64> = vec![base_range_mm];
     if pattern != CalibrationPattern::Boundary {
-        for r in [0.15, 0.60, 2.0] {
+        for r in [0.02, 0.1, 0.5, 2.0, 5.0] {
             if r > base_range_mm + 1e-6 {
                 attempt_ranges.push(r);
             }
@@ -2076,8 +2477,8 @@ fn fit_curve_radii_and_pitch(
 
     for attempt_range in attempt_ranges {
         search_range = attempt_range;
-        let anchor_in = if prior_params.is_some() { center_seed_in } else { best_vec[0] };
-        let anchor_out = if prior_params.is_some() { center_seed_out } else { best_vec[1] };
+        let anchor_in = center_seed_in;
+        let anchor_out = center_seed_out;
         let lo_in = (anchor_in - search_range).max(16.0);
         let hi_in = (anchor_in + search_range).min(38.0).max(lo_in + 1e-4);
         let lo_out = (anchor_out - search_range).max(lo_in + 10.0);
@@ -2088,7 +2489,7 @@ fn fit_curve_radii_and_pitch(
         distinct_sols.clear();
 
         // Fast linearized phase-well scan so fine DVD/BD pitch turns are never skipped
-        let mut center_cand = seed_src.clone();
+        let mut center_cand = gen_params.clone();
         center_cand.inner_radius_mm = anchor_in.clamp(lo_in, hi_in);
         center_cand.outer_radius_mm = anchor_out.clamp(lo_out, hi_out);
         let mut lin_used = false;
@@ -2116,8 +2517,10 @@ fn fit_curve_radii_and_pitch(
                     evaluate_curve_phase_at_radius(&gen_geom, &p_plus_out.1, gen_params, pattern, d.r),
                 ) {
                     ph0.push(a0);
-                    din.push((ai - a0) * 1e6);
-                    dou.push((ao - a0) * 1e6);
+                    // Phases are wrapped angles: normalize the finite difference so a 2π
+                    // wrap between the samples cannot poison the derivative.
+                    din.push(normalize_angle(ai - a0) * 1e6);
+                    dou.push(normalize_angle(ao - a0) * 1e6);
                 } else {
                     ok = false;
                     break;
@@ -2131,10 +2534,56 @@ fn fit_curve_radii_and_pitch(
                 let range_dou = (dou.iter().copied().fold(f64::NEG_INFINITY, f64::max)
                     - dou.iter().copied().fold(f64::INFINITY, f64::min))
                 .max(1.0);
-                let cols = (1 + (((hi_in - lo_in) * range_din / (PI * 0.25)).ceil() as usize))
-                    .clamp(17, 360);
-                let rows = (1 + (((hi_out - lo_out) * range_dou / (PI * 0.25)).ceil() as usize))
-                    .clamp(17, 360);
+                let mut cols = (1 + (((hi_in - lo_in) * range_din / (PI * 0.25)).ceil() as usize)).max(17);
+                let mut rows = (1 + (((hi_out - lo_out) * range_dou / (PI * 0.25)).ceil() as usize)).max(17);
+                if pattern == CalibrationPattern::Boundary {
+                    if cols * rows > 800_000 {
+                        return Err(DiscError::InvalidGeometry(
+                            "Слишком много кандидатов витков в текущем диапазоне — сузьте окно поиска радиусов.".into(),
+                        ));
+                    }
+                    // C# BoundaryFitter corner-linearization guard: the linearized well scan is
+                    // only trustworthy when the exact phase stays close to its first-order model
+                    // at all 4 corners. (C# CrossFitter has no such guard: it evaluates exactly.)
+                    for (ci, co) in [(lo_in, lo_out), (lo_in, hi_out), (hi_in, lo_out), (hi_in, hi_out)] {
+                        let mut corner = center_cand.clone();
+                        corner.inner_radius_mm = ci;
+                        corner.outer_radius_mm = co;
+                        let corner_geom = DiscGeometry::new(&corner).map_err(|_| {
+                            DiscError::InvalidGeometry(
+                                "Границы окна поиска выходят за допустимую модель диска — сузьте диапазон радиусов.".into(),
+                            )
+                        })?;
+                        let mut emin = f64::INFINITY;
+                        let mut emax = f64::NEG_INFINITY;
+                        for (idx, d) in data.iter().enumerate() {
+                            let exact = evaluate_curve_phase_at_radius(&gen_geom, &corner_geom, gen_params, pattern, d.r)
+                                .ok_or_else(|| {
+                                    DiscError::InvalidGeometry(
+                                        "Границы окна поиска выходят за допустимую модель диска — сузьте диапазон радиусов.".into(),
+                                    )
+                                })?;
+                            let lin = ph0[idx]
+                                + din[idx] * (ci - center_cand.inner_radius_mm)
+                                + dou[idx] * (co - center_cand.outer_radius_mm);
+                            // Phases are wrapped angles: compare the nonlinearity remainder
+                            // modulo 2π so whole-turn wraps do not trip the guard.
+                            let e = normalize_angle(exact - lin);
+                            emin = emin.min(e);
+                            emax = emax.max(e);
+                        }
+                        if emax - emin > PI / 8.0 {
+                            return Err(DiscError::InvalidGeometry(
+                                "Изменение угла в окне поиска слишком велико для надёжного перебора витков — сузьте диапазон радиусов.".into(),
+                            ));
+                        }
+                    }
+                } else {
+                    // Fine seeds from a linearized scan but every well is refined with the exact
+                    // model and analytical shape seeds are added; C# uses a 17x17 exact grid.
+                    cols = cols.min(128);
+                    rows = rows.min(128);
+                }
                 let mult = (symmetry_arms.max(1)) as f64;
                 let period = (2.0 * PI) / mult;
 
@@ -2169,8 +2618,8 @@ fn fit_curve_radii_and_pitch(
                         }
                         let rot = sin_s.atan2(cos_s) / mult;
                         // Unwrap once per continuous arm/segment (never per-point, which would erase spiral winding).
-                        let mut cost = 0.0;
-                        let mut w_tot = 0.0;
+                        let mut cost = 0.0f64;
+                        let mut w_tot = 0.0f64;
                         for (idx, d) in data.iter().enumerate() {
                             let shift = period * ((rot - grp_means[d.group]) / period).round();
                             let err = ((diff_buf[idx] + shift - rot) * d.ang_scale).abs();
@@ -2212,7 +2661,7 @@ fn fit_curve_radii_and_pitch(
                 let ri = lo_in + (hi_in - lo_in) * (i as f64) / ((steps - 1) as f64);
                 for j in 0..steps {
                     let ro = lo_out + (hi_out - lo_out) * (j as f64) / ((steps - 1) as f64);
-                    let mut cand = seed_src.clone();
+                    let mut cand = gen_params.clone();
                     cand.inner_radius_mm = ri;
                     cand.outer_radius_mm = ro;
                     if let Some(ev) = eval_curve_model(
@@ -2235,7 +2684,14 @@ fn fit_curve_radii_and_pitch(
         clamped_best[1] = clamped_best[1].clamp(lo_out, hi_out);
         seeds.push((clamped_best, best_eval.cost));
         seeds.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        for &(seed_v, _) in seeds.iter().take(24) {
+        // C#: "Never silently truncate competing wells" — every resolved local minimum is
+        // refined with the exact physical model; only an unmanageable count is a hard fail.
+        if seeds.len() > 8192 {
+            return Err(DiscError::InvalidGeometry(
+                "Слишком много допустимых интервалов витков — сузьте диапазон радиусов или добавьте более длинный фрагмент границы.".into(),
+            ));
+        }
+        for &(seed_v, _) in seeds.iter() {
             if let Some((v_ref, ev_ref)) = refine_curve_lm(
                 &seed_v,
                 2,
@@ -2308,41 +2764,43 @@ fn fit_curve_radii_and_pitch(
             }
         }
         distinct_sols.sort_by(|a, b| a.1.cost.partial_cmp(&b.1.cost).unwrap_or(std::cmp::Ordering::Equal));
-        let near_edge = (best_vec[0] - lo_in).abs() < search_range * 0.02
-            || (hi_in - best_vec[0]).abs() < search_range * 0.02
-            || (best_vec[1] - lo_out).abs() < search_range * 0.02
-            || (hi_out - best_vec[1]).abs() < search_range * 0.02;
-        if !near_edge || attempt_range >= 2.0 {
+        let near_edge = (best_vec[0] - lo_in).abs() < search_range * 0.005
+            || (hi_in - best_vec[0]).abs() < search_range * 0.005
+            || (best_vec[1] - lo_out).abs() < search_range * 0.005
+            || (hi_out - best_vec[1]).abs() < search_range * 0.005;
+        if !near_edge {
             break;
         }
     }
 
     let mut warnings = Vec::new();
+    let mut ambiguous_winding = false;
     let span = data.iter().map(|d| d.r).fold(f64::NEG_INFINITY, f64::max)
         - data.iter().map(|d| d.r).fold(f64::INFINITY, f64::min);
     let target_span = (best_vec[1] - best_vec[0]).max(1.0);
     let (lo_in, hi_in, lo_out, hi_out) = final_bounds;
 
     if pattern == CalibrationPattern::Boundary {
-        let on_boundary = (best_vec[0] - lo_in).min(hi_in - best_vec[0]) < search_range * 0.005
-            || (best_vec[1] - lo_out).min(hi_out - best_vec[1]) < search_range * 0.005;
+        let on_boundary = (best_vec[0] - lo_in).min(hi_in - best_vec[0]) < search_range * 0.002
+            || (best_vec[1] - lo_out).min(hi_out - best_vec[1]) < search_range * 0.002;
         if on_boundary {
             warnings.push(
                 "Решение Boundary упёрлось в границу окна поиска — уточните радиусы в Coarse и проверьте разметку.".into(),
             );
         }
-        if span / target_span < 0.55 {
+        if best_eval.rms_mm > 0.15 || best_eval.max_mm > (0.3_f64).max(best_eval.rms_mm * 4.0) {
             warnings.push(
-                "Фрагменты волны охватывают менее 55% радиуса — продлите кривую ближе к краям для исключения лишних витков.".into(),
+                "Фрагменты границы не согласуются с одной моделью диска — проверьте ошибочные точки, коррекцию перспективы и не пересекает ли фрагмент другую границу.".into(),
             );
         }
         let noise = best_eval.rms_mm.max(0.02);
-        let eff_n = (data.len() as f64).min((group_count as f64) * 5.0);
+        let eff_n = effective_point_count(&data).min((prep.independent_regions * 5) as f64);
         let ambiguity_gap = noise * noise * 12.0 / (eff_n - 3.0).max(1.0);
         if distinct_sols.iter().skip(1).any(|(sv, ev)| {
             ev.rms_mm * ev.rms_mm <= best_eval.rms_mm * best_eval.rms_mm + ambiguity_gap
                 && (sv[0] - best_vec[0]).abs().max((sv[1] - best_vec[1]).abs()) > 0.00015
         }) {
+            ambiguous_winding = true;
             warnings.push(
                 "Обнаружены конкурирующие витки с близкой ошибкой — удлините разметку волны ближе к R_in/R_out.".into(),
             );
@@ -2461,6 +2919,23 @@ fn fit_curve_radii_and_pitch(
         }
     }
 
+    // C#-parity winding ambiguity gate for the label-free Fine workflow: a competing
+    // well with comparable RMS means the turn count is not confirmed — block application.
+    if pattern == CalibrationPattern::Fine {
+        let noise = best_eval.rms_mm.max(0.02);
+        let eff_n = effective_point_count(&data).min((prep.independent_regions * 5) as f64);
+        let ambiguity_gap = noise * noise * 12.0 / (eff_n - 3.0).max(1.0);
+        if distinct_sols.iter().skip(1).any(|(sv, ev)| {
+            ev.rms_mm * ev.rms_mm <= best_eval.rms_mm * best_eval.rms_mm + ambiguity_gap
+                && (sv[0] - best_vec[0]).abs().max((sv[1] - best_vec[1]).abs()) > 0.00015
+        }) {
+            ambiguous_winding = true;
+            warnings.push(
+                "Обнаружены конкурирующие витки креста с близкой ошибкой — результат НЕ применён. Удлините лучи или добавьте фрагменты на других радиусах.".into(),
+            );
+        }
+    }
+
     let mut updated = gen_params.clone();
     updated.inner_radius_mm = best_vec[0];
     updated.outer_radius_mm = best_vec[1];
@@ -2477,7 +2952,16 @@ fn fit_curve_radii_and_pitch(
     }
     let predicted_curves = predict_calibration_curves(gen_params, &updated, pattern, best_eval.rotation);
 
+    // C# CalibrationBoundaryFitter: ANY warning means the winding is not confirmed and the
+    // result must not be applied or propagated. Fine blocks only on winding ambiguity;
+    // its other warnings (cubic coverage, high RMS) stay informational.
+    let succeeded = if pattern == CalibrationPattern::Boundary {
+        warnings.is_empty()
+    } else {
+        !ambiguous_winding
+    };
     Ok(CurveFitResult {
+        succeeded,
         updated_params: updated,
         rotation_rad: best_eval.rotation,
         rms_error_mm: best_eval.rms_mm,
@@ -3489,7 +3973,8 @@ pub struct CalibrationSession {
     pub photo_path: String,
     pub outer_points: Vec<(f64, f64)>,
     pub hole_points: Vec<(f64, f64)>,
-    pub band_points: Vec<(f64, f64)>,
+    #[serde(default)]
+    pub band_edges: Vec<BandEdgePoint>,
     #[serde(default)]
     pub curve_segments: Vec<CurveTraceSegment>,
     #[serde(default)]
@@ -3521,7 +4006,7 @@ impl Default for CalibrationSession {
             photo_path: String::new(),
             outer_points: Vec::new(),
             hole_points: Vec::new(),
-            band_points: Vec::new(),
+            band_edges: Vec::new(),
             curve_segments: vec![CurveTraceSegment {
                 id: 0,
                 points_mm: Vec::new(),

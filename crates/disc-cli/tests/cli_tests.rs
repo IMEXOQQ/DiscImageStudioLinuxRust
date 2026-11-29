@@ -12,7 +12,7 @@ fn test_cli_presets_and_calibrate_and_dry_run_burn() {
 
     // 2. Calibrate coarse radii via CLI
     let cal = Command::new(bin)
-        .args(["calibrate", "--coarse-radii", "25.7,31.2,35.6,41.5,48.0,56.5"])
+        .args(["calibrate", "--coarse-radii", "25.95,32.40,37.77,44.70,50.41,56.91"])
         .output()
         .unwrap();
     assert!(cal.status.success(), "calibrate failed: {}", String::from_utf8_lossy(&cal.stderr));
@@ -111,14 +111,11 @@ fn test_cli_presets_and_calibrate_and_dry_run_burn() {
     let mut sess = disc_core::solver::CalibrationSession::default();
     sess.pattern = disc_core::CalibrationPattern::Coarse;
     sess.parameters = disc_core::DiscParameters::default_dvd();
-    sess.band_points = vec![
-        (25.6, 0.0),
-        (31.2, 0.0),
-        (35.6, 0.0),
-        (41.5, 0.0),
-        (48.0, 0.0),
-        (56.5, 0.0),
-    ];
+    sess.band_edges = [25.95, 32.40, 37.77, 44.70, 50.41, 56.91]
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| disc_core::solver::BandEdgePoint { edge: i, x_mm: x, y_mm: 0.0 })
+        .collect();
     let sess_path = dir.join("cli_session.json");
     let log_path = dir.join("cli.log");
     sess.save(&sess_path).unwrap();

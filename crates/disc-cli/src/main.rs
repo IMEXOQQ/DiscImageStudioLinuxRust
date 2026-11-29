@@ -587,27 +587,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let fit = fit_circle_pratt(&pts)?;
                 println!("{}", serde_json::to_string_pretty(&fit)?);
             } else if !coarse_radii.is_empty() {
+                if coarse_radii.len() != 6 {
+                    return Err("Передайте ровно 6 радиусов границ B1..B6 от центра к краю".into());
+                }
                 let base = DiscParameters::default_dvd();
-                let fit = solve_radii_from_coarse_bands(&coarse_radii, &base)?;
+                let edges: Vec<(usize, f64)> =
+                    coarse_radii.iter().enumerate().map(|(i, &rv)| (i, rv)).collect();
+                let fit = solve_radii_from_coarse_bands(&edges, &base)?;
                 println!("{}", serde_json::to_string_pretty(&fit)?);
             } else if let Some(sess_path) = session {
                 let sess = CalibrationSession::load(&sess_path)?;
                 match sess.pattern {
                     disc_core::CalibrationPattern::Coarse => {
-                        let mut radii: Vec<f64> = sess
-                            .band_points
+                        let edges: Vec<(usize, f64)> = sess
+                            .band_edges
                             .iter()
-                            .map(|&(x, y)| (x * x + y * y).sqrt())
+                            .map(|b| (b.edge, b.radius_mm()))
                             .collect();
-                        radii.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                        let fit = solve_radii_from_coarse_bands(&radii, &sess.parameters)?;
+                        let fit = solve_radii_from_coarse_bands(&edges, &sess.parameters)?;
                         println!("{}", serde_json::to_string_pretty(&fit)?);
                     }
                     disc_core::CalibrationPattern::Boundary => {
                         let res = disc_core::solver::fit_boundary_curves(
                             &sess.curve_segments,
                             &sess.parameters,
-                            0.8,
+                            0.02,
                         )?;
                         println!("{}", serde_json::to_string_pretty(&res)?);
                     }

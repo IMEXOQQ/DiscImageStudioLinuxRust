@@ -32,8 +32,8 @@ use disc_core::solver::{
     auto_detect_disc_contours, auto_trace_pattern_curves, fit_boundary_curves_with_prior,
     fit_circle_pratt, fit_fine_curves_and_rings_with_prior, predict_calibration_curves,
     predict_fine_ring_radii, read_coarse_angle_sweep, rectify_disc_photo,
-    solve_radii_from_coarse_bands, suggest_photo_contours, CalibrationSession, CircleFit,
-    CurveFitResult, CurveTraceSegment, PhotoRectification,
+    solve_radii_from_coarse_bands, suggest_photo_contours, BandEdgePoint, CalibrationSession,
+    CircleFit, CurveFitResult, CurveTraceSegment, PhotoRectification,
 };
 use disc_core::{
     compute_calibration_readback_stats, fine_ring_radii_mm, CalibrationPattern,
@@ -153,7 +153,7 @@ pub struct DesignUndoSnapshot {
 pub struct CalibUndoSnapshot {
     pub outer_points: Vec<(f64, f64)>,
     pub hole_points: Vec<(f64, f64)>,
-    pub band_points: Vec<(f64, f64)>,
+    pub band_edges: Vec<BandEdgePoint>,
     pub boundary_segments: Vec<CurveTraceSegment>,
     pub fine_arms: Vec<CurveTraceSegment>,
 }
@@ -247,6 +247,7 @@ pub struct StudioApp {
     pub calib_show_predicted: bool,
     pub calib_snap_ray: bool,
     pub calib_ray_angle_deg: Option<f64>,
+    pub calib_active_band_edge: usize,
     pub calib_photo_canvas: PhotoCanvasState,
     pub calib_rect_canvas: PhotoCanvasState,
     pub calib_outer_fit: Option<CircleFit>,
@@ -500,6 +501,7 @@ impl StudioApp {
             calib_show_predicted: false,
             calib_snap_ray,
             calib_ray_angle_deg: None,
+            calib_active_band_edge: 0,
             calib_photo_canvas: PhotoCanvasState::default(),
             calib_rect_canvas: PhotoCanvasState::default(),
             calib_outer_fit: None,
@@ -646,7 +648,7 @@ impl StudioApp {
         CalibUndoSnapshot {
             outer_points: self.calib_session.outer_points.clone(),
             hole_points: self.calib_session.hole_points.clone(),
-            band_points: self.calib_session.band_points.clone(),
+            band_edges: self.calib_session.band_edges.clone(),
             boundary_segments: self.calib_boundary_segments.clone(),
             fine_arms: self.calib_fine_arms.clone(),
         }
@@ -676,13 +678,13 @@ impl StudioApp {
             self.calib_redo.push(CalibUndoSnapshot {
                 outer_points: self.calib_session.outer_points.clone(),
                 hole_points: self.calib_session.hole_points.clone(),
-                band_points: self.calib_session.band_points.clone(),
+                band_edges: self.calib_session.band_edges.clone(),
                 boundary_segments: self.calib_boundary_segments.clone(),
                 fine_arms: self.calib_fine_arms.clone(),
             });
             self.calib_session.outer_points = prev.outer_points;
             self.calib_session.hole_points = prev.hole_points;
-            self.calib_session.band_points = prev.band_points;
+            self.calib_session.band_edges = prev.band_edges;
             self.calib_boundary_segments = prev.boundary_segments;
             self.calib_fine_arms = prev.fine_arms;
             self.calib_show_photo_circles = false;
@@ -696,13 +698,13 @@ impl StudioApp {
             self.calib_undo.push(CalibUndoSnapshot {
                 outer_points: self.calib_session.outer_points.clone(),
                 hole_points: self.calib_session.hole_points.clone(),
-                band_points: self.calib_session.band_points.clone(),
+                band_edges: self.calib_session.band_edges.clone(),
                 boundary_segments: self.calib_boundary_segments.clone(),
                 fine_arms: self.calib_fine_arms.clone(),
             });
             self.calib_session.outer_points = nxt.outer_points;
             self.calib_session.hole_points = nxt.hole_points;
-            self.calib_session.band_points = nxt.band_points;
+            self.calib_session.band_edges = nxt.band_edges;
             self.calib_boundary_segments = nxt.boundary_segments;
             self.calib_fine_arms = nxt.fine_arms;
             self.notify("Калибровка: повтор (Redo)", pal.text_muted);
@@ -1289,10 +1291,21 @@ impl StudioApp {
             Ok(img) => {
                 let rgba = img.to_rgba8();
                 let (w, h) = rgba.dimensions();
+                // egui textures are capped (2048 px in software contexts): downscale the
+                // display texture only; full-resolution raw is kept for rectification math.
+                let max_side = 2048u32;
+                let color_img = if w.max(h) > max_side {
+                    let scale = max_side as f64 / w.max(h) as f64;
+                    let tw = ((w as f64 * scale).round() as u32).max(1);
+                    let th = ((h as f64 * scale).round() as u32).max(1);
+                    let resized =
+                        image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
+                    ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &resized)
+                } else {
+                    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
+                };
                 let raw = rgba.into_raw();
                 self.calib_photo_size = (w as usize, h as usize);
-                let color_img =
-                    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &raw);
                 self.calib_photo_tex = Some(ctx.load_texture(
                     "calib_photo_tex",
                     color_img,
@@ -1415,22 +1428,22 @@ impl StudioApp {
     }
 
     pub fn align_calibration_points_to_ray(&mut self) {
-        if self.calib_session.band_points.is_empty() {
+        if self.calib_session.band_edges.is_empty() {
             return;
         }
         self.push_calib_undo();
         let anchor = self
             .calib_ray_angle_deg
             .unwrap_or_else(|| {
-                let (x, y) = self.calib_session.band_points[0];
-                y.atan2(x).to_degrees()
+                let b = &self.calib_session.band_edges[0];
+                b.y_mm.atan2(b.x_mm).to_degrees()
             })
             .to_radians();
         let dir = (anchor.cos(), anchor.sin());
-        for pt in &mut self.calib_session.band_points {
-            let r = (pt.0 * pt.0 + pt.1 * pt.1).sqrt();
-            pt.0 = r * dir.0;
-            pt.1 = r * dir.1;
+        for pt in &mut self.calib_session.band_edges {
+            let r = pt.radius_mm();
+            pt.x_mm = r * dir.0;
+            pt.y_mm = r * dir.1;
         }
         self.calib_ray_angle_deg = Some(anchor.to_degrees());
     }
@@ -1461,12 +1474,18 @@ impl StudioApp {
                 self.push_calib_undo();
                 match pattern {
                     CalibrationPattern::Coarse => {
-                        self.calib_session.band_points = res.band_points_mm;
+                        self.calib_session.band_edges = res
+                            .band_points_mm
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &(x, y))| BandEdgePoint { edge: i, x_mm: x, y_mm: y })
+                            .collect();
+                        self.calib_active_band_edge = 0;
                         self.calib_ray_angle_deg = self
                             .calib_session
-                            .band_points
+                            .band_edges
                             .first()
-                            .map(|&(x, y)| y.atan2(x).to_degrees());
+                            .map(|b| b.y_mm.atan2(b.x_mm).to_degrees());
                     }
                     CalibrationPattern::Boundary => {
                         self.calib_boundary_segments = res.curve_segments;
@@ -1520,18 +1539,22 @@ impl StudioApp {
 
         match self.calib_session.pattern {
             CalibrationPattern::Coarse => {
-                if self.calib_session.band_points.len() < 4 {
-                    self.notify("Отметьте минимум 4 точки B1..B6 по лучу (лучше все 6)", pal.warning);
+                if self.calib_session.band_edges.len() < 4 {
+                    self.notify(
+                        "Отметьте минимум 4 края B1..B6 (обязательно оба края полос B1 и B3)",
+                        pal.warning,
+                    );
                     return;
                 }
-                let mut radii: Vec<f64> = self
+                let edges: Vec<(usize, f64)> = self
                     .calib_session
-                    .band_points
+                    .band_edges
                     .iter()
-                    .map(|(x, y)| (x * x + y * y).sqrt())
+                    .map(|b| (b.edge, b.radius_mm()))
                     .collect();
+                let mut radii: Vec<f64> = edges.iter().map(|&(_, rv)| rv).collect();
                 radii.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                match solve_radii_from_coarse_bands(&radii, &self.calib_gen_params) {
+                match solve_radii_from_coarse_bands(&edges, &self.calib_gen_params) {
                     Ok(res) => {
                         let sweep_res = if radii.len() >= 6 {
                             if let Some((ref rect_rgba, rect_dim)) = self.calib_rect_rgba {
@@ -1599,48 +1622,58 @@ impl StudioApp {
                     self.notify("Постройте хотя бы одну кривую (мин. 2 точки)", pal.warning);
                     return;
                 }
-                // C# CalibrationBoundaryFitter parity: keep tight ±0.05 mm search box when Coarse exists!
+                // C# CalibrationBoundaryFitter parity: the ±0.05 mm search box requires Coarse.
+                if self.calib_session.coarse_rms_mm.is_none() {
+                    self.notify(
+                        "Для Boundary сначала выполните Coarse — поиск витков ограничен окном ±0.05 мм",
+                        pal.warning,
+                    );
+                    return;
+                }
                 let prior = self.calib_params.clone();
-                let (prior_opt, range) = if self.calib_session.coarse_rms_mm.is_some() {
-                    (Some(&prior), 0.05)
-                } else {
-                    (None, 0.35)
-                };
-                match fit_boundary_curves_with_prior(&segs, &self.calib_gen_params, prior_opt, range) {
+                match fit_boundary_curves_with_prior(&segs, &self.calib_gen_params, Some(&prior), 0.02) {
                     Ok(fit) => {
-                        let mut merged = self.calib_params.clone();
-                        merged.inner_radius_mm = fit.updated_params.inner_radius_mm;
-                        merged.outer_radius_mm = fit.updated_params.outer_radius_mm;
-                        self.calib_params = merged;
                         self.calib_last_rotation_rad = fit.rotation_rad;
                         self.calib_predicted_curves = predict_calibration_curves(
                             &self.calib_gen_params,
-                            &self.calib_params,
+                            &fit.updated_params,
                             CalibrationPattern::Boundary,
                             fit.rotation_rad,
                         );
                         self.calib_show_predicted = true;
-                        self.calib_session.boundary_rms_mm = Some(fit.rms_error_mm);
-                        self.calib_session.rms_mm = fit.rms_error_mm;
+                        // C# parity: warnings mean the winding is unconfirmed — the result is
+                        // diagnostic only and must not be applied or unlock the Fine prior.
+                        if fit.succeeded {
+                            let mut merged = self.calib_params.clone();
+                            merged.inner_radius_mm = fit.updated_params.inner_radius_mm;
+                            merged.outer_radius_mm = fit.updated_params.outer_radius_mm;
+                            self.calib_params = merged;
+                            self.calib_session.boundary_rms_mm = Some(fit.rms_error_mm);
+                            self.calib_session.rms_mm = fit.rms_error_mm;
+                        }
                         let warn_suffix = if fit.warnings.is_empty() {
                             String::new()
                         } else {
                             format!(" | Предупреждение: {}", fit.warnings.join("; "))
                         };
                         self.calib_status = format!(
-                            "Boundary: R_in={:.5}, R_out={:.5} мм, угол={:.2}°, RMS={:.4} мм{}",
-                            self.calib_params.inner_radius_mm,
-                            self.calib_params.outer_radius_mm,
+                            "Boundary: R_in={:.5}, R_out={:.5} мм, угол={:.2}°, RMS={:.4} мм{}{}",
+                            fit.updated_params.inner_radius_mm,
+                            fit.updated_params.outer_radius_mm,
                             fit.rotation_rad.to_degrees(),
                             fit.rms_error_mm,
+                            if fit.succeeded { "" } else { " [НЕ ПРИМЕНЕНО]" },
                             warn_suffix,
                         );
-                        let has_warnings = !fit.warnings.is_empty();
+                        let succeeded = fit.succeeded;
                         self.calib_last_fit = Some(fit);
-                        if has_warnings {
-                            self.notify("Граница рассчитана (есть предупреждения — проверьте статус)", pal.warning);
-                        } else {
+                        if succeeded {
                             self.notify("Волновая граница откалибрована", pal.success);
+                        } else {
+                            self.notify(
+                                "Boundary: витки не подтверждены — результат НЕ применён. Проверьте предупреждения в статусе.",
+                                pal.warning,
+                            );
                         }
                     }
                     Err(e) => self.notify(e.to_string(), pal.danger),
@@ -1674,11 +1707,13 @@ impl StudioApp {
                     self.calib_fit_cubic,
                 ) {
                     Ok(fit) => {
-                        self.calib_params = fit.updated_params.clone();
+                        if fit.succeeded {
+                            self.calib_params = fit.updated_params.clone();
+                        }
                         self.calib_last_rotation_rad = fit.rotation_rad;
                         self.calib_predicted_curves = predict_calibration_curves(
                             &self.calib_gen_params,
-                            &self.calib_params,
+                            &fit.updated_params,
                             CalibrationPattern::Fine,
                             fit.rotation_rad,
                         );
@@ -1687,8 +1722,10 @@ impl StudioApp {
                             &self.calib_params,
                         );
                         self.calib_show_predicted = true;
-                        self.calib_session.fine_rms_mm = Some(fit.rms_error_mm);
-                        self.calib_session.rms_mm = fit.rms_error_mm;
+                        if fit.succeeded {
+                            self.calib_session.fine_rms_mm = Some(fit.rms_error_mm);
+                            self.calib_session.rms_mm = fit.rms_error_mm;
+                        }
                         let warn_suffix = if fit.warnings.is_empty() {
                             String::new()
                         } else {
@@ -2604,9 +2641,9 @@ impl StudioApp {
                         self.push_calib_undo();
                         match self.calib_session.pattern {
                             CalibrationPattern::Coarse => {
-                                if let Some(pt) = self.calib_session.band_points.get_mut(pi) {
-                                    pt.0 += arrow_dx * 0.05 * mult;
-                                    pt.1 += arrow_dy * 0.05 * mult;
+                                if let Some(pt) = self.calib_session.band_edges.get_mut(pi) {
+                                    pt.x_mm += arrow_dx * 0.05 * mult;
+                                    pt.y_mm += arrow_dy * 0.05 * mult;
                                 }
                             }
                             CalibrationPattern::Boundary => {
