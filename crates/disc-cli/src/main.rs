@@ -144,8 +144,8 @@ enum Commands {
         files_outer_ring: bool,
         #[arg(long)]
         sectors: Option<u32>,
-        #[arg(long, default_value = "write-safe-light-v1")]
-        read_compat: String,
+        #[arg(long)]
+        read_compat: Option<String>,
         #[arg(long, default_value_t = 0.45)]
         dither: f64,
         #[arg(long, default_value = "blue-noise")]
@@ -405,8 +405,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             params.transform.invert_colors = invert;
             params.transform.scale = scale;
             params.transform.rotation_deg = rotation;
-            if let Some(rc) = DvdReadCompatibilityMode::from_id(&read_compat) {
+            if let Some(rc) = read_compat.as_deref().and_then(DvdReadCompatibilityMode::from_id) {
                 params.dvd_read_compatibility = rc;
+            } else if calib.is_some() {
+                // C# parity: calibration targets default to Off — byte substitutions speckle
+                // solid pattern features and destroy optical calibration contrast.
+                params.dvd_read_compatibility = DvdReadCompatibilityMode::Off;
             }
 
             let loaded = if let Some(ref p) = input {

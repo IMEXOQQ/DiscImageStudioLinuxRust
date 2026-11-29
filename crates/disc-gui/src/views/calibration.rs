@@ -128,7 +128,12 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
                             app.calib_params = app.calib_gen_params.clone();
                         }
                         app.calib_sectors_user_edited = false;
-                        app.sync_rw_calibration_compat();
+                        if !app.calib_dvd_compat_user_chosen {
+                            app.calib_gen_params.dvd_read_compatibility =
+                                disc_core::DvdReadCompatibilityMode::Off;
+                            app.calib_params.dvd_read_compatibility =
+                                disc_core::DvdReadCompatibilityMode::Off;
+                        }
                         app.apply_media_sectors_to_calibration(false);
                         app.calib_nominal_fine_rings = disc_core::fine_ring_radii_mm(&app.calib_gen_params);
                         app.calib_target_dirty = true;

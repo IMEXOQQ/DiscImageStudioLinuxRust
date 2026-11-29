@@ -826,33 +826,6 @@ impl StudioApp {
         }
     }
 
-    /// Upgrades DVD calibration write compatibility to WriteSafeStrong when an RW/RE disc is in
-    /// the drive, unless the user already chose a compatibility mode manually in Step 1.
-    pub fn sync_rw_calibration_compat(&mut self) {
-        if self.calib_dvd_compat_user_chosen {
-            return;
-        }
-        let is_rw = self
-            .media_info
-            .as_ref()
-            .map(|m| m.present && m.is_rewritable)
-            .unwrap_or(false);
-        if is_rw
-            && self.calib_gen_params.family == DiscFamily::Dvd
-            && matches!(
-                self.calib_gen_params.dvd_read_compatibility,
-                disc_core::DvdReadCompatibilityMode::Off
-                    | disc_core::DvdReadCompatibilityMode::WriteSafeLight
-            )
-        {
-            self.calib_gen_params.dvd_read_compatibility =
-                disc_core::DvdReadCompatibilityMode::WriteSafeStrong;
-            self.calib_params.dvd_read_compatibility =
-                disc_core::DvdReadCompatibilityMode::WriteSafeStrong;
-            self.calib_target_dirty = true;
-        }
-    }
-
     /// Reads `total_sectors` from the inserted optical medium (if probed and > 0) into calibration parameters.
     pub fn apply_media_sectors_to_calibration(&mut self, force: bool) -> bool {
         let Some(ref m) = self.media_info else {
@@ -913,7 +886,11 @@ impl StudioApp {
         }
         self.calib_dvd_compat_user_chosen = false;
         self.calib_sectors_user_edited = false;
-        self.sync_rw_calibration_compat();
+        // C# parity (CalibrationTarget.EffectiveDvdReadCompatibilityMode): calibration targets
+        // default to Off. Read-compatibility byte substitutions speckle solid pattern features
+        // (cross arms, guards, half-disc) and destroy the optical contrast calibration relies on.
+        self.calib_gen_params.dvd_read_compatibility = disc_core::DvdReadCompatibilityMode::Off;
+        self.calib_params.dvd_read_compatibility = disc_core::DvdReadCompatibilityMode::Off;
         self.apply_media_sectors_to_calibration(false);
         self.calib_nominal_fine_rings = fine_ring_radii_mm(&self.calib_gen_params);
         self.calib_target_dirty = true;
@@ -2522,7 +2499,6 @@ impl StudioApp {
                             self.allow_rw_overwrite = true;
                         }
                     }
-                    self.sync_rw_calibration_compat();
                     if !self.calib_sectors_user_edited {
                         self.apply_media_sectors_to_calibration(false);
                     }
@@ -3185,7 +3161,8 @@ mod tests {
             disc_core::DvdReadCompatibilityMode::WriteSafeLight
         );
 
-        // 2. WriteSafeLight -> WriteSafeStrong on RW disc probe
+        // 2. RW disc probe must NOT upgrade compatibility: byte substitutions destroy the
+        // optical calibration pattern (C# keeps the target recipe, default Off).
         app.tx
             .send(WorkerEvent::DriveProbed {
                 drives: Vec::new(),
@@ -3196,33 +3173,25 @@ mod tests {
         assert!(app.allow_rw_overwrite);
         assert_eq!(
             app.calib_gen_params.dvd_read_compatibility,
-            disc_core::DvdReadCompatibilityMode::WriteSafeStrong
+            disc_core::DvdReadCompatibilityMode::WriteSafeLight
         );
         assert_eq!(
             app.calib_params.dvd_read_compatibility,
-            disc_core::DvdReadCompatibilityMode::WriteSafeStrong
+            disc_core::DvdReadCompatibilityMode::WriteSafeLight
         );
 
-        // 3. Off -> WriteSafeStrong via enter_calibration_wizard when RW already in drive
+        // 3. enter_calibration_wizard resets the recipe to Off (C# default) even with RW in drive
         app.calib_gen_params.dvd_read_compatibility = disc_core::DvdReadCompatibilityMode::Off;
         app.calib_params.dvd_read_compatibility = disc_core::DvdReadCompatibilityMode::Off;
         app.enter_calibration_wizard(None);
         assert_eq!(
             app.calib_gen_params.dvd_read_compatibility,
-            disc_core::DvdReadCompatibilityMode::WriteSafeStrong
+            disc_core::DvdReadCompatibilityMode::Off
         );
 
-        // 4. Custom/manual modes (e.g. WriteSafeZone or user-chosen WriteSafeLight) are preserved on DriveProbed
+        // 4. User-chosen modes are preserved on DriveProbed
         app.calib_gen_params.dvd_read_compatibility =
             disc_core::DvdReadCompatibilityMode::WriteSafeZone;
-        app.sync_rw_calibration_compat();
-        assert_eq!(
-            app.calib_gen_params.dvd_read_compatibility,
-            disc_core::DvdReadCompatibilityMode::WriteSafeZone
-        );
-
-        app.calib_gen_params.dvd_read_compatibility =
-            disc_core::DvdReadCompatibilityMode::WriteSafeLight;
         app.calib_dvd_compat_user_chosen = true;
         app.tx
             .send(WorkerEvent::DriveProbed {
@@ -3233,14 +3202,20 @@ mod tests {
         app.poll_worker(&ctx);
         assert_eq!(
             app.calib_gen_params.dvd_read_compatibility,
-            disc_core::DvdReadCompatibilityMode::WriteSafeLight
+            disc_core::DvdReadCompatibilityMode::WriteSafeZone
         );
 
         // 5. Non-DVD families are untouched
         app.calib_dvd_compat_user_chosen = false;
         app.calib_gen_params = disc_core::DiscParameters::default_cd();
         app.calib_gen_params.dvd_read_compatibility = disc_core::DvdReadCompatibilityMode::Off;
-        app.sync_rw_calibration_compat();
+        app.tx
+            .send(WorkerEvent::DriveProbed {
+                drives: Vec::new(),
+                media: Some(rw_media),
+            })
+            .unwrap();
+        app.poll_worker(&ctx);
         assert_eq!(
             app.calib_gen_params.dvd_read_compatibility,
             disc_core::DvdReadCompatibilityMode::Off
