@@ -221,14 +221,26 @@ fn test_fine_flexible_arbitrary_curve_fragments() {
     true_p.pitch_linear = 1.8e-4;
 
     let curves = predict_calibration_curves(&gen_p, &true_p, CalibrationPattern::Fine, 0.28);
-    // Split and reorder into 6 partial non-standard curve segments (not ordered 0..3!)
+    // Split and reorder into 6 partial non-standard curve segments (not ordered 0..3!).
+    // Predicted curves are adaptively sampled, so fragments are cut by radius windows
+    // (equivalent to the original uniform-index slices) and thinned for speed.
+    let frag = |c: &[(f64, f64)], lo: f64, hi: f64| -> Vec<(f64, f64)> {
+        c.iter()
+            .copied()
+            .filter(|&(x, y)| {
+                let r = x.hypot(y);
+                r >= lo && r <= hi
+            })
+            .step_by(4)
+            .collect()
+    };
     let partial_segs = vec![
-        CurveTraceSegment { id: 10, points_mm: curves[2][5..35].to_vec() },
-        CurveTraceSegment { id: 11, points_mm: curves[2][45..80].to_vec() },
-        CurveTraceSegment { id: 22, points_mm: curves[0][10..70].to_vec() },
-        CurveTraceSegment { id: 35, points_mm: curves[3][15..65].to_vec() },
-        CurveTraceSegment { id: 44, points_mm: curves[1][20..85].to_vec() },
-        CurveTraceSegment { id: 50, points_mm: curves[0][75..115].to_vec() },
+        CurveTraceSegment { id: 10, points_mm: frag(&curves[2], 24.4, 27.2) },
+        CurveTraceSegment { id: 11, points_mm: frag(&curves[2], 28.2, 31.5) },
+        CurveTraceSegment { id: 22, points_mm: frag(&curves[0], 24.9, 30.6) },
+        CurveTraceSegment { id: 35, points_mm: frag(&curves[3], 25.4, 30.1) },
+        CurveTraceSegment { id: 44, points_mm: frag(&curves[1], 25.9, 32.0) },
+        CurveTraceSegment { id: 50, points_mm: frag(&curves[0], 31.1, 34.8) },
     ];
     let res = fit_fine_cross_curves(&partial_segs, &gen_p, 0.25, true).unwrap();
     assert!(

@@ -1700,6 +1700,9 @@ pub fn evaluate_curve_phase_at_radius(
 }
 
 /// Generates smooth overlay curves `(x_mm, y_mm)` in rectified disc space for Boundary / Fine patterns.
+/// C# `CalibrationCrossPrediction.GetOutline` parity: adaptive subdivision with a 0.2 mm radial
+/// step cap, 0.01 mm chord tolerance and a 5-degree unwrapped angular bound, so the overlay
+/// stays smooth at any zoom even when the residual shear winds the curve several turns.
 pub fn predict_calibration_curves(
     gen_params: &DiscParameters,
     actual_params: &DiscParameters,
@@ -1714,20 +1717,79 @@ pub fn predict_calibration_curves(
     };
     let r0 = actual_params.inner_radius_mm;
     let r1 = actual_params.outer_radius_mm;
-    let samples = if pattern == CalibrationPattern::Coarse { 0 } else { 360usize };
     let arm_starts: &[f64] = match pattern {
         CalibrationPattern::Boundary => &[-PI * 0.5, PI * 0.5],
         CalibrationPattern::Fine => &[-PI * 0.5, 0.0, PI * 0.5, PI],
         CalibrationPattern::Coarse => return Vec::new(),
     };
+    const MAX_STEP_MM: f64 = 0.2;
+    const CHORD_TOL_MM: f64 = 0.01;
+    const MAX_ANGLE_STEP: f64 = PI / 36.0;
+    const MAX_DEPTH: u32 = 22;
+    const MAX_POINTS: usize = 8192;
+
+    fn chord_dist(m: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let t = (((m.0 - a.0) * dx + (m.1 - a.1) * dy) / (dx * dx + dy * dy).max(1e-30))
+            .clamp(0.0, 1.0);
+        ((m.0 - a.0 - t * dx).powi(2) + (m.1 - a.1 - t * dy).powi(2)).sqrt()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn subdivide(
+        eval: &dyn Fn(f64) -> Option<(f64, f64, f64)>,
+        ra: f64,
+        ea: (f64, f64, f64),
+        rb: f64,
+        eb: (f64, f64, f64),
+        depth: u32,
+        out: &mut Vec<(f64, f64)>,
+    ) {
+        let span = rb - ra;
+        let mut split = span > MAX_STEP_MM || (eb.2 - ea.2).abs() > MAX_ANGLE_STEP;
+        if !split {
+            for t in [0.25_f64, 0.5, 0.75] {
+                let Some(em) = eval(ra + span * t) else {
+                    split = true;
+                    break;
+                };
+                if chord_dist((em.0, em.1), (ea.0, ea.1), (eb.0, eb.1)) > CHORD_TOL_MM {
+                    split = true;
+                    break;
+                }
+            }
+        }
+        if split && depth < MAX_DEPTH && out.len() < MAX_POINTS {
+            if let Some(em) = eval(ra + span * 0.5) {
+                subdivide(eval, ra, ea, ra + span * 0.5, em, depth + 1, out);
+                subdivide(eval, ra + span * 0.5, em, rb, eb, depth + 1, out);
+                return;
+            }
+        }
+        out.push((eb.0, eb.1));
+    }
+
     let mut curves = Vec::with_capacity(arm_starts.len());
     for &arm_ang in arm_starts {
-        let mut pts = Vec::with_capacity(samples);
-        for i in 0..samples {
-            let r = r0 + (r1 - r0) * (i as f64) / ((samples - 1) as f64);
-            if let Some(phase) = evaluate_curve_phase_at_radius(&gen_g, &act_g, gen_params, pattern, r) {
-                let theta = arm_ang + rotation_rad + phase;
-                pts.push((r * theta.cos(), r * theta.sin()));
+        // Unwrapped polar angle is returned alongside xy so the angular bound sees true
+        // winding instead of an atan2-wrapped jump.
+        let eval = |r: f64| -> Option<(f64, f64, f64)> {
+            let phase = evaluate_curve_phase_at_radius(&gen_g, &act_g, gen_params, pattern, r)?;
+            let theta = arm_ang + rotation_rad + phase;
+            Some((r * theta.cos(), r * theta.sin(), theta))
+        };
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        if let (Some(ea), Some(eb)) = (eval(r0), eval(r1)) {
+            pts.push((ea.0, ea.1));
+            subdivide(&eval, r0, ea, r1, eb, 0, &mut pts);
+        } else {
+            // Fallback: uniform sampling, skipping radii without a valid continuation.
+            for i in 0..360 {
+                let r = r0 + (r1 - r0) * (i as f64) / 359.0;
+                if let Some((x, y, _)) = eval(r) {
+                    pts.push((x, y));
+                }
             }
         }
         curves.push(pts);
