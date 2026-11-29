@@ -32,6 +32,11 @@
 **/*.tiff
 !assets/disc-image-studio.png
 
+# Agent / assistant service files & session handoff notes
+/.agents/
+/AGENTS.md
+/SESSION_HANDOFF.md
+
 # Editor / OS clutter
 .vscode/
 .idea/
