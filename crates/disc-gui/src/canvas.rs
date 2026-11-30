@@ -1,6 +1,6 @@
 use std::f64::consts::PI;
 
-use disc_core::solver::{BandEdgePoint, CircleFit, CurveTraceSegment};
+use disc_core::solver::{BandEdgePoint, CircleFit, CurvePointError, CurveTraceSegment};
 use disc_core::ImageLayer;
 use eframe::egui::epaint::{Mesh, Vertex};
 use eframe::egui::{
@@ -820,6 +820,7 @@ pub enum RectifiedCalibTool<'a> {
         active_seg: usize,
         segments: &'a mut Vec<CurveTraceSegment>,
         predicted_curves: &'a [Vec<(f64, f64)>],
+        point_errors: &'a [CurvePointError],
         show_predicted: bool,
     },
     FineCrossArms {
@@ -828,6 +829,7 @@ pub enum RectifiedCalibTool<'a> {
         predicted_curves: &'a [Vec<(f64, f64)>],
         predicted_ring_radii_mm: &'a [f64],
         nominal_ring_radii_mm: &'a [f64],
+        point_errors: &'a [CurvePointError],
         show_predicted: bool,
     },
 }
@@ -1075,6 +1077,7 @@ pub fn draw_rectified_calibration_canvas(
             active_seg,
             segments,
             predicted_curves,
+            point_errors,
             show_predicted,
         } => {
             changed = draw_curve_trace_tool(
@@ -1094,6 +1097,7 @@ pub fn draw_rectified_calibration_canvas(
                 predicted_curves,
                 &[],
                 &[],
+                point_errors,
                 *show_predicted,
                 hover_pos,
                 primary_pressed,
@@ -1106,6 +1110,7 @@ pub fn draw_rectified_calibration_canvas(
             predicted_curves,
             predicted_ring_radii_mm,
             nominal_ring_radii_mm,
+            point_errors,
             show_predicted,
         } => {
             changed = draw_curve_trace_tool(
@@ -1125,6 +1130,7 @@ pub fn draw_rectified_calibration_canvas(
                 predicted_curves,
                 predicted_ring_radii_mm,
                 nominal_ring_radii_mm,
+                point_errors,
                 *show_predicted,
                 hover_pos,
                 primary_pressed,
@@ -1169,6 +1175,7 @@ fn draw_curve_trace_tool(
     predicted_curves: &[Vec<(f64, f64)>],
     predicted_ring_radii_mm: &[f64],
     nominal_ring_radii_mm: &[f64],
+    point_errors: &[CurvePointError],
     show_predicted: bool,
     hover_pos: Option<Pos2>,
     primary_pressed: bool,
@@ -1240,7 +1247,39 @@ fn draw_curve_trace_tool(
     });
     update_cursor_for_points(ui, resp, hov.is_some(), state.dragging_idx.is_some());
 
+    // Per-point residuals from the latest fit. The solver retains exact observed
+    // coordinates (Boundary sorts/deduplicates internally), so nearest-coordinate matching
+    // here is exact up to serialization roundoff and also covers Fine's original point order.
+    let mut errors_by_point: Vec<Vec<Option<f64>>> = segments
+        .iter()
+        .map(|seg| vec![None; seg.points_mm.len()])
+        .collect();
+    for error in point_errors {
+        let Some(si) = segments.iter().position(|seg| seg.id == error.segment_id) else {
+            continue;
+        };
+        let Some(pi) = segments[si]
+            .points_mm
+            .iter()
+            .enumerate()
+            .map(|(pi, &(x, y))| {
+                (pi, (x - error.x_mm).powi(2) + (y - error.y_mm).powi(2))
+            })
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(pi, _)| pi)
+        else {
+            continue;
+        };
+        let slot = &mut errors_by_point[si][pi];
+        *slot = Some(slot.unwrap_or(0.0).max(error.error_mm));
+    }
+    let worst_error = point_errors
+        .iter()
+        .map(|error| error.error_mm)
+        .fold(0.0_f64, f64::max);
+
     // Draw user-traced segments & points
+    let mut worst_screen: Option<(Pos2, f64)> = None;
     for (si, seg) in segments.iter().enumerate() {
         let col = ARM_COLORS[si % ARM_COLORS.len()];
         let is_active = seg.id == active_seg || si == active_seg;
@@ -1256,14 +1295,29 @@ fn draw_curve_trace_tool(
             let scr = mm_to_scr(xm, ym);
             let pt_hov = hov == Some((si, pi));
             let is_sel = state.selected_idx == Some((si, pi));
-            let r = if pt_hov || is_sel { 6.0 } else { 4.5 };
-            painter.circle_filled(scr, r, col);
+            let error = errors_by_point[si][pi].unwrap_or(0.0);
+            let is_worst = error > 0.0 && (error - worst_error).abs() < 1e-12;
+            let mut r = if pt_hov || is_sel { 6.0 } else { 4.5 };
+            let mut point_col = col;
+            if error >= 0.05 {
+                point_col = if error >= 0.15 {
+                    Color32::from_rgb(239, 68, 68)
+                } else {
+                    Color32::from_rgb(251, 191, 36)
+                };
+            }
+            if is_worst && error >= 0.05 {
+                r = 7.0;
+                point_col = Color32::from_rgb(239, 68, 68);
+                worst_screen = Some((scr, error));
+            }
+            painter.circle_filled(scr, r, point_col);
             painter.circle_stroke(
                 scr,
                 r + 1.0,
                 Stroke::new(
-                    if pt_hov || is_sel { 2.0_f32 } else { 1.0_f32 },
-                    if is_sel {
+                    if pt_hov || is_sel || is_worst { 2.0_f32 } else { 1.0_f32 },
+                    if is_sel || is_worst {
                         Color32::YELLOW
                     } else if pt_hov {
                         Color32::WHITE
@@ -1273,6 +1327,15 @@ fn draw_curve_trace_tool(
                 ),
             );
         }
+    }
+    if let Some((scr, error)) = worst_screen {
+        painter.text(
+            scr + Vec2::new(10.0, -10.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{error:.2} мм"),
+            egui::FontId::proportional(13.0),
+            Color32::from_rgb(255, 90, 90),
+        );
     }
 
     if primary_pressed && resp.hovered() {

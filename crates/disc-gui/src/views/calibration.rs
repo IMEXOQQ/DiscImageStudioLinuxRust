@@ -22,6 +22,32 @@ fn pattern_label_ru(pat: CalibrationPattern) -> &'static str {
     }
 }
 
+/// `(segment_id, RMS, maximum, worst point)` sorted by decreasing maximum residual.
+fn worst_curve_segments(
+    fit: &disc_core::solver::CurveFitResult,
+) -> Vec<(usize, f64, f64, (f64, f64))> {
+    let mut by_segment = std::collections::BTreeMap::<usize, (f64, usize, f64, (f64, f64))>::new();
+    for point in &fit.point_errors {
+        let entry = by_segment
+            .entry(point.segment_id)
+            .or_insert((0.0, 0, 0.0, (0.0, 0.0)));
+        entry.0 += point.error_mm * point.error_mm;
+        entry.1 += 1;
+        if point.error_mm >= entry.2 {
+            entry.2 = point.error_mm;
+            entry.3 = (point.x_mm, point.y_mm);
+        }
+    }
+    let mut result: Vec<_> = by_segment
+        .into_iter()
+        .map(|(id, (squared, count, maximum, worst))| {
+            (id, (squared / count.max(1) as f64).sqrt(), maximum, worst)
+        })
+        .collect();
+    result.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    result
+}
+
 /// Builds a human-readable target filename from calibration name and stage (`<Name>_<stage>.iso`/`.wav`).
 pub fn calibration_target_filename(
     calib_name: &str,
@@ -265,6 +291,7 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
                     app.calib_session.pattern = pat;
                     app.calib_target_dirty = true;
                     app.calib_snap_ray = pat == CalibrationPattern::Coarse;
+                    app.calib_last_fit = None;
                     app.calib_show_predicted = false;
                 }
                 ui.label(egui::RichText::new(pat.description_ru()).size(11.0).color(pal.text_muted));
@@ -707,6 +734,12 @@ fn draw_step3_canvas(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme:
         .map(|s| s.id)
         .unwrap_or(0);
 
+    let point_errors = app
+        .calib_last_fit
+        .as_ref()
+        .map(|fit| fit.point_errors.as_slice())
+        .unwrap_or(&[]);
+
     let tool = match app.calib_session.pattern {
         CalibrationPattern::Coarse => RectifiedCalibTool::CoarseRay {
             snap_ray: app.calib_snap_ray,
@@ -719,6 +752,7 @@ fn draw_step3_canvas(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme:
             active_seg: active_id_b,
             segments: &mut app.calib_boundary_segments,
             predicted_curves: &app.calib_predicted_curves,
+            point_errors,
             show_predicted: app.calib_show_predicted,
         },
         CalibrationPattern::Fine => RectifiedCalibTool::FineCrossArms {
@@ -727,6 +761,7 @@ fn draw_step3_canvas(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme:
             predicted_curves: &app.calib_predicted_curves,
             predicted_ring_radii_mm: &app.calib_fine_predicted_rings,
             nominal_ring_radii_mm: &app.calib_nominal_fine_rings,
+            point_errors,
             show_predicted: app.calib_show_predicted,
         },
     };
@@ -762,6 +797,7 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                     app.calib_session.pattern = pat;
                                     app.calib_target_dirty = true;
                                     app.calib_snap_ray = pat == CalibrationPattern::Coarse;
+                                    app.calib_last_fit = None;
                                     app.calib_show_predicted = false;
                                 }
                             }
@@ -993,6 +1029,68 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                         {
                             app.solve_calibration_stage();
                         }
+
+                        if let Some(fit) = app.calib_last_fit.as_ref() {
+                            let worst = worst_curve_segments(fit);
+                            if !worst.is_empty() {
+                                ui.add_space(5.0);
+                                ui.label(
+                                    egui::RichText::new("Ошибки разметки (нажмите для выбора):")
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                );
+                                for (segment_id, rms, maximum, worst_point) in worst.iter().take(4) {
+                                    let current_segments = match app.calib_session.pattern {
+                                        CalibrationPattern::Boundary => &app.calib_boundary_segments,
+                                        CalibrationPattern::Fine => &app.calib_fine_arms,
+                                        CalibrationPattern::Coarse => continue,
+                                    };
+                                    let Some(index) = current_segments
+                                        .iter()
+                                        .position(|seg| seg.id == *segment_id)
+                                    else {
+                                        continue;
+                                    };
+                                    let kind = if app.calib_session.pattern == CalibrationPattern::Boundary {
+                                        "Волна"
+                                    } else {
+                                        "Кривая"
+                                    };
+                                    let angle = worst_point.1.atan2(worst_point.0).to_degrees();
+                                    let text = format!(
+                                        "{kind} {}: RMS {rms:.3}, макс {maximum:.3} мм",
+                                        index + 1
+                                    );
+                                    if ui
+                                        .selectable_label(false, text)
+                                        .on_hover_text(format!(
+                                            "Худшая точка: r={:.2} мм, угол={:.1}°. ПКМ по точке — удалить.",
+                                            worst_point.0.hypot(worst_point.1),
+                                            angle
+                                        ))
+                                        .clicked()
+                                    {
+                                        match app.calib_session.pattern {
+                                            CalibrationPattern::Boundary => {
+                                                app.calib_active_boundary_seg = index;
+                                            }
+                                            CalibrationPattern::Fine => {
+                                                app.calib_active_fine_arm = index;
+                                            }
+                                            CalibrationPattern::Coarse => {}
+                                        }
+                                    }
+                                }
+                                ui.label(
+                                    egui::RichText::new(
+                                        "На фото: жёлтые ≥0.05 мм, красные ≥0.15 мм; худшая точка подписана.",
+                                    )
+                                    .size(10.5)
+                                    .color(pal.text_muted),
+                                );
+                            }
+                        }
+
                         let (can_apply_next, next_pat, next_btn_label, next_btn_hint) =
                             match app.calib_session.pattern {
                                 CalibrationPattern::Coarse => (

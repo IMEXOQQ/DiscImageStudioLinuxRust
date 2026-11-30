@@ -161,6 +161,24 @@ fn test_boundary_curve_fitter_and_fine_cross_curve_fitter() {
         })
         .collect();
     let res_b = fit_boundary_curves(&segs_b, &gen_p, 0.02).unwrap();
+    let expected_points: usize = segs_b.iter().map(|seg| seg.points_mm.len()).sum();
+    assert_eq!(res_b.point_errors.len(), expected_points);
+    for error in &res_b.point_errors {
+        let segment = segs_b
+            .iter()
+            .find(|seg| seg.id == error.segment_id)
+            .expect("point error must retain its source segment ID");
+        assert!(
+            segment.points_mm.contains(&(error.x_mm, error.y_mm)),
+            "point error must retain exact source coordinates"
+        );
+    }
+    let worst_point = res_b
+        .point_errors
+        .iter()
+        .map(|point| point.error_mm)
+        .fold(0.0_f64, f64::max);
+    assert!((worst_point - res_b.max_error_mm).abs() < 1e-12);
     assert!(
         (res_b.updated_params.inner_radius_mm - true_p.inner_radius_mm).abs() < 0.01,
         "Boundary R_in got {} vs {}",

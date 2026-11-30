@@ -1503,6 +1503,7 @@ impl StudioApp {
         self.calib_gen_params.pitch_cubic = self.calib_params.pitch_cubic;
         self.calib_gen_params.total_sectors = self.calib_params.total_sectors;
         self.calib_gen_params.usable_sectors = self.calib_params.usable_sectors;
+        self.calib_last_fit = None;
         self.calib_nominal_fine_rings = fine_ring_radii_mm(&self.calib_gen_params);
         self.calib_readback_stats =
             compute_calibration_readback_stats(self.calib_session.pattern, &self.calib_gen_params);

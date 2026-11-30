@@ -1663,6 +1663,15 @@ pub struct CurveTraceSegment {
     pub points_mm: Vec<(f64, f64)>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CurvePointError {
+    pub segment_id: usize,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    /// Absolute locally normal curve residual for this observed point.
+    pub error_mm: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurveFitResult {
     /// C#-parity `Succeeded`: false means the fit is diagnostic only and its parameters
@@ -1673,6 +1682,9 @@ pub struct CurveFitResult {
     pub rms_error_mm: f64,
     pub max_error_mm: f64,
     pub predicted_curves: Vec<Vec<(f64, f64)>>,
+    /// Absolute residual for every point that participated in the fit, including failed fits.
+    #[serde(default)]
+    pub point_errors: Vec<CurvePointError>,
     pub warnings: Vec<String>,
 }
 
@@ -1824,11 +1836,14 @@ struct PhaseDatum {
     theta: f64,
     ang_scale: f64,
     weight: f64,
+    x_mm: f64,
+    y_mm: f64,
 }
 
 struct PreparedCurveData {
     data: Vec<PhaseDatum>,
     group_count: usize,
+    group_ids: Vec<usize>,
     independent_regions: usize,
 }
 
@@ -2063,6 +2078,8 @@ fn prepare_curve_data(
                     theta: angles[i],
                     ang_scale: scale,
                     weight: 1.0 / ((seg_pts.len() * n) as f64),
+                    x_mm: pts[i].0,
+                    y_mm: pts[i].1,
                 });
             }
         }
@@ -2105,6 +2122,7 @@ fn prepare_curve_data(
         return Ok(PreparedCurveData {
             data,
             group_count,
+            group_ids: non_empty.iter().map(|s| s.id).collect(),
             independent_regions,
         });
     }
@@ -2184,6 +2202,8 @@ fn prepare_curve_data(
                 theta: angles[i],
                 ang_scale: scale,
                 weight: w_raw[i] * w_norm,
+                x_mm: pts[i].0,
+                y_mm: pts[i].1,
             });
         }
     }
@@ -2203,6 +2223,7 @@ fn prepare_curve_data(
     Ok(PreparedCurveData {
         data,
         group_count: non_empty.len(),
+        group_ids: non_empty.iter().map(|s| s.id).collect(),
         independent_regions,
     })
 }
@@ -2433,6 +2454,7 @@ pub fn fit_fine_curves_and_rings_with_prior(
                     CalibrationPattern::Fine,
                     0.0,
                 ),
+                point_errors: Vec::new(),
                 warnings,
             });
         }
@@ -3021,6 +3043,16 @@ fn fit_curve_prepared(
         ));
     }
     let predicted_curves = predict_calibration_curves(gen_params, &updated, pattern, best_eval.rotation);
+    let point_errors = data
+        .iter()
+        .zip(&best_eval.residuals)
+        .map(|(d, &residual)| CurvePointError {
+            segment_id: prep.group_ids[d.group],
+            x_mm: d.x_mm,
+            y_mm: d.y_mm,
+            error_mm: residual.abs(),
+        })
+        .collect();
 
     // C# CalibrationBoundaryFitter: ANY warning means the winding is not confirmed and the
     // result must not be applied or propagated. Fine blocks only on winding ambiguity;
@@ -3037,6 +3069,7 @@ fn fit_curve_prepared(
         rms_error_mm: best_eval.rms_mm,
         max_error_mm: best_eval.max_mm,
         predicted_curves,
+        point_errors,
         warnings,
     })
 }
