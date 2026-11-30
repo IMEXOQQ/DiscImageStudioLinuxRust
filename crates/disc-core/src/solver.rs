@@ -1760,12 +1760,14 @@ pub fn predict_calibration_curves(
                 }
             }
         }
-        if split && depth < MAX_DEPTH && out.len() < MAX_POINTS {
-            if let Some(em) = eval(ra + span * 0.5) {
-                subdivide(eval, ra, ea, ra + span * 0.5, em, depth + 1, out);
-                subdivide(eval, ra + span * 0.5, em, rb, eb, depth + 1, out);
-                return;
-            }
+        if split
+            && depth < MAX_DEPTH
+            && out.len() < MAX_POINTS
+            && let Some(em) = eval(ra + span * 0.5)
+        {
+            subdivide(eval, ra, ea, ra + span * 0.5, em, depth + 1, out);
+            subdivide(eval, ra + span * 0.5, em, rb, eb, depth + 1, out);
+            return;
         }
         out.push((eb.0, eb.1));
     }

@@ -953,3 +953,64 @@ fn test_boundary_fit_recovers_radii_from_csharp_convention_photo_model() {
         );
     }
 }
+
+/// Adaptive prediction must stay smooth under the same strong shear that made the old
+/// 360-point overlay visibly polygonal. This checks every emitted segment, not just totals.
+#[test]
+fn test_predicted_curves_adaptive_sampling_is_smooth_under_strong_shear() {
+    use disc_core::solver::evaluate_curve_phase_at_radius;
+
+    let gen_p = DiscParameters::default_dvd();
+    let mut true_p = gen_p.clone();
+    true_p.inner_radius_mm = 23.95;
+    true_p.outer_radius_mm = 58.05;
+    true_p.pitch_linear = 1.8e-4;
+    let gen_g = DiscGeometry::new(&gen_p).unwrap();
+    let act_g = DiscGeometry::new(&true_p).unwrap();
+
+    for (pattern, arm_starts) in [
+        (CalibrationPattern::Boundary, vec![-PI / 2.0, PI / 2.0]),
+        (CalibrationPattern::Fine, vec![-PI / 2.0, 0.0, PI / 2.0, PI]),
+    ] {
+        let rotation = 0.28;
+        let curves = predict_calibration_curves(&gen_p, &true_p, pattern, rotation);
+        assert_eq!(curves.len(), arm_starts.len());
+        for (curve, arm_start) in curves.iter().zip(arm_starts) {
+            assert!(curve.len() > 360, "{pattern:?}: expected adaptive refinement");
+            for pair in curve.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let ra = a.0.hypot(a.1);
+                let rb = b.0.hypot(b.1);
+                assert!(rb > ra, "{pattern:?}: predicted radius must strictly increase");
+                assert!(rb - ra <= 0.2 + 1e-9, "{pattern:?}: radial step {} mm", rb - ra);
+
+                let theta = |r: f64| {
+                    arm_start
+                        + rotation
+                        + evaluate_curve_phase_at_radius(&gen_g, &act_g, &gen_p, pattern, r)
+                            .unwrap()
+                };
+                assert!(
+                    (theta(rb) - theta(ra)).abs() <= PI / 36.0 + 1e-9,
+                    "{pattern:?}: angular step exceeds 5 degrees"
+                );
+
+                let rm = (ra + rb) * 0.5;
+                let th = theta(rm);
+                let middle = (rm * th.cos(), rm * th.sin());
+                let dx = b.0 - a.0;
+                let dy = b.1 - a.1;
+                let t = (((middle.0 - a.0) * dx + (middle.1 - a.1) * dy)
+                    / (dx * dx + dy * dy).max(1e-30))
+                    .clamp(0.0, 1.0);
+                let chord_error = ((middle.0 - a.0 - t * dx).powi(2)
+                    + (middle.1 - a.1 - t * dy).powi(2))
+                .sqrt();
+                assert!(
+                    chord_error <= 0.01 + 1e-9,
+                    "{pattern:?}: midpoint deviates {chord_error} mm from chord"
+                );
+            }
+        }
+    }
+}

@@ -1486,6 +1486,16 @@ impl StudioApp {
     /// Applies solved calibration parameters (`R_in`, `R_out`, `c1..c3`, sectors) to the next target generator.
     pub fn apply_calib_params_to_target(&mut self) {
         let pal = self.palette();
+        // A regenerated target invalidates downstream measurements, but the current stage
+        // stays marked as solved for the RMS summary and for the wizard's back-navigation.
+        match self.calib_session.pattern {
+            CalibrationPattern::Coarse => {
+                self.calib_session.boundary_rms_mm = None;
+                self.calib_session.fine_rms_mm = None;
+            }
+            CalibrationPattern::Boundary => self.calib_session.fine_rms_mm = None,
+            CalibrationPattern::Fine => {}
+        }
         self.calib_gen_params.inner_radius_mm = self.calib_params.inner_radius_mm;
         self.calib_gen_params.outer_radius_mm = self.calib_params.outer_radius_mm;
         self.calib_gen_params.pitch_linear = self.calib_params.pitch_linear;
@@ -1507,9 +1517,21 @@ impl StudioApp {
         );
     }
 
+    fn invalidate_current_calibration_stage(&mut self) {
+        match self.calib_session.pattern {
+            CalibrationPattern::Coarse => self.calib_session.coarse_rms_mm = None,
+            CalibrationPattern::Boundary => self.calib_session.boundary_rms_mm = None,
+            CalibrationPattern::Fine => self.calib_session.fine_rms_mm = None,
+        }
+    }
+
     pub fn solve_calibration_stage(&mut self) {
         let pal = self.palette();
         self.sync_curve_segments_to_session();
+        // A previous successful solve belongs to the previous measurements. Invalidate this
+        // stage before recomputing so an error or an ambiguous fit cannot leave a stale
+        // "apply and continue" unlock behind.
+        self.invalidate_current_calibration_stage();
         let _ = self
             .calib_session
             .save(&CalibrationSession::autosave_path());
@@ -1600,10 +1622,10 @@ impl StudioApp {
                     self.notify("Постройте хотя бы одну кривую (мин. 3 точки на фрагмент)", pal.warning);
                     return;
                 }
-                // C# CalibrationBoundaryFitter parity: the ±0.05 mm search box requires Coarse.
+                // C# CalibrationBoundaryFitter parity: the small winding search box requires Coarse.
                 if self.calib_session.coarse_rms_mm.is_none() {
                     self.notify(
-                        "Для Boundary сначала выполните Coarse — поиск витков ограничен окном ±0.05 мм",
+                        "Для Boundary сначала выполните Coarse — поиск витков ограничен окном ±0.01 мм",
                         pal.warning,
                     );
                     return;
@@ -1700,7 +1722,7 @@ impl StudioApp {
                         );
                         self.calib_fine_predicted_rings = predict_fine_ring_radii(
                             &self.calib_gen_params,
-                            &self.calib_params,
+                            &fit.updated_params,
                         );
                         self.calib_show_predicted = true;
                         if fit.succeeded {
@@ -1713,17 +1735,24 @@ impl StudioApp {
                             format!(" | Предупреждение: {}", fit.warnings.join("; "))
                         };
                         self.calib_status = format!(
-                            "Fine: R_in={:.5}, c1={:.6}, c2={:.6}, c3={:.6}, RMS={:.4} мм{}",
+                            "Fine: R_in={:.5}, c1={:.6}, c2={:.6}, c3={:.6}, RMS={:.4} мм{}{}",
                             fit.updated_params.inner_radius_mm,
                             fit.updated_params.pitch_linear,
                             fit.updated_params.pitch_quadratic,
                             fit.updated_params.pitch_cubic,
                             fit.rms_error_mm,
+                            if fit.succeeded { "" } else { " [НЕ ПРИМЕНЕНО]" },
                             warn_suffix,
                         );
                         let has_warnings = !fit.warnings.is_empty();
+                        let succeeded = fit.succeeded;
                         self.calib_last_fit = Some(fit);
-                        if has_warnings {
+                        if !succeeded {
+                            self.notify(
+                                "Fine: витки не подтверждены — результат НЕ применён. Проверьте предупреждения в статусе.",
+                                pal.warning,
+                            );
+                        } else if has_warnings {
                             self.notify("Точный расчёт выполнен (есть предупреждения — проверьте статус)", pal.warning);
                         } else {
                             self.notify("Точный шаг c1..c3 откалиброван", pal.success);
@@ -3341,5 +3370,45 @@ mod tests {
         assert!((app.calib_gen_params.pitch_quadratic - 4.2e-5).abs() < 1e-12);
         assert!((app.calib_gen_params.pitch_cubic + 2.0e-5).abs() < 1e-12);
         assert_eq!(app.calib_gen_params.total_sectors, 2_297_888);
+    }
+
+    #[test]
+    fn test_calibration_stage_invalidation_and_downstream_unlocks() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx, false);
+
+        // Re-solving invalidates the current stage even when the previous solve succeeded.
+        for pattern in CalibrationPattern::ALL {
+            app.calib_session.pattern = pattern;
+            app.calib_session.coarse_rms_mm = Some(0.01);
+            app.calib_session.boundary_rms_mm = Some(0.01);
+            app.calib_session.fine_rms_mm = Some(0.01);
+            app.invalidate_current_calibration_stage();
+            match pattern {
+                CalibrationPattern::Coarse => assert!(app.calib_session.coarse_rms_mm.is_none()),
+                CalibrationPattern::Boundary => {
+                    assert!(app.calib_session.boundary_rms_mm.is_none())
+                }
+                CalibrationPattern::Fine => assert!(app.calib_session.fine_rms_mm.is_none()),
+            }
+        }
+
+        // Applying a new target invalidates downstream results only: the current stage remains
+        // available for the RMS summary and wizard navigation.
+        app.calib_session.pattern = CalibrationPattern::Coarse;
+        app.calib_session.coarse_rms_mm = Some(0.01);
+        app.calib_session.boundary_rms_mm = Some(0.02);
+        app.calib_session.fine_rms_mm = Some(0.03);
+        app.apply_calib_params_to_target();
+        assert!(app.calib_session.coarse_rms_mm.is_some());
+        assert!(app.calib_session.boundary_rms_mm.is_none());
+        assert!(app.calib_session.fine_rms_mm.is_none());
+
+        app.calib_session.pattern = CalibrationPattern::Boundary;
+        app.calib_session.boundary_rms_mm = Some(0.02);
+        app.calib_session.fine_rms_mm = Some(0.03);
+        app.apply_calib_params_to_target();
+        assert!(app.calib_session.boundary_rms_mm.is_some());
+        assert!(app.calib_session.fine_rms_mm.is_none());
     }
 }
