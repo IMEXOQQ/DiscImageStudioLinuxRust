@@ -174,6 +174,37 @@ fn show_recents_and_drive_column(app: &mut StudioApp, ui: &mut egui::Ui) {
                     app.refresh_drives();
                 }
             });
+
+            ui.add_space(8.0);
+
+            section_card(ui, &pal, "Проверено на DVD", |ui| {
+                if app.dvd_proof_tex.is_none() {
+                    if let Ok(img) = image::load_from_memory(include_bytes!(
+                        "../../../../assets/dvd-proof.jpg"
+                    )) {
+                        let rgba = img.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                        app.dvd_proof_tex = Some(ui.ctx().load_texture(
+                            "dvd_proof",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                if let Some(ref tex) = app.dvd_proof_tex {
+                    let side = ui.available_width().min(360.0);
+                    ui.image((tex.id(), egui::vec2(side, side)));
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Реальная запись на DVD+RW после калибровки Coarse → Boundary → Fine.",
+                    )
+                    .size(11.5)
+                    .color(pal.text_muted),
+                );
+            });
         });
 }
 

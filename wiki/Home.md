@@ -9,6 +9,33 @@
 
 ---
 
+## Проверено на DVD
+
+Полный цикл **Coarse → Boundary → Fine → генерация → запись** проверен на реальном DVD+RW (TSSTcorp TS-L633C, носитель Verbatim MKM/A02).
+
+<img src="../images/Result.jpg" alt="Результат записи изображения на DVD+RW" width="720">
+
+<table>
+<tr>
+<td><img src="../images/design.png" alt="Редактор слоёв и пре-рендер" width="420"></td>
+<td><img src="../images/DiscPerpective.png" alt="Разметка внешнего края и центрального отверстия" width="420"></td>
+</tr>
+<tr>
+<td>Дизайн и пре-рендер</td>
+<td>Выравнивание перспективы</td>
+</tr>
+<tr>
+<td><img src="../images/CoarseCalibration.png" alt="Разметка шести краёв Coarse" width="420"></td>
+<td><img src="../images/burn.png" alt="Прожиг DVD+RW с телеметрией" width="420"></td>
+</tr>
+<tr>
+<td>Калибровка Coarse</td>
+<td>Запись с телеметрией</td>
+</tr>
+</table>
+
+---
+
 ## Архитектура и логика работы GUI
 
 Приложение разделено на три независимых состояния (`WorkspaceMode` в `crates/disc-gui/src/app.rs`), чтобы не смешивать дизайн, проекты и калибровку:

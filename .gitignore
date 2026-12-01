@@ -21,7 +21,7 @@
 **/*.log
 /logs/
 
-# Calibration photos & rendered artwork (keep repository icon)
+# Calibration photos & rendered artwork (keep repository icon and proof/gallery images)
 **/*.ppm
 **/*.png
 **/*.jpg
@@ -31,6 +31,10 @@
 **/*.tif
 **/*.tiff
 !assets/disc-image-studio.png
+!assets/dvd-proof.jpg
+!images/
+!images/*.png
+!images/*.jpg
 
 # Agent / assistant service files & session handoff notes
 /.agents/
