@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
 APPDIR="${DIST_DIR}/DiscImageStudio.AppDir"
 ARCH="$(uname -m)"
+VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${ROOT_DIR}/Cargo.toml")"
 
 copy_burn_tool() {
     local name="$1"
@@ -119,9 +120,10 @@ elif [ -x "${ROOT_DIR}/tools/appimagetool-${ARCH}.AppImage" ]; then
     TOOL="${ROOT_DIR}/tools/appimagetool-${ARCH}.AppImage"
 fi
 
-OUT_APPIMAGE="${DIST_DIR}/DiscImageStudio-${ARCH}.AppImage"
+OUT_APPIMAGE="${DIST_DIR}/DiscImageStudio-${VERSION}-${ARCH}.AppImage"
 if [ -n "${TOOL}" ]; then
     ARCH="${ARCH}" "${TOOL}" "${APPDIR}" "${OUT_APPIMAGE}"
+    ln -sfn "$(basename "${OUT_APPIMAGE}")" "${DIST_DIR}/DiscImageStudio-${ARCH}.AppImage"
     echo "[4/4] Готово! AppImage собран: ${OUT_APPIMAGE}"
 else
     echo "[4/4] AppDir собран: ${APPDIR}"

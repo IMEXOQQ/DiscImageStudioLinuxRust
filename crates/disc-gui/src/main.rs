@@ -12,7 +12,10 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("disc-image-studio")
-        .with_title("DiscImageStudio Rust — LabelFlash / DiscT@2 & Калибровка")
+        .with_title(format!(
+            "DiscImageStudio Rust {} — LabelFlash / DiscT@2 & Калибровка",
+            env!("CARGO_PKG_VERSION")
+        ))
         .with_inner_size([1240.0, 780.0])
         .with_min_inner_size([640.0, 520.0]);
 

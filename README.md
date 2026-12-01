@@ -99,6 +99,14 @@ chmod +x install.sh
 - GUI: `~/.local/bin/disc-image-studio` и ярлык `~/.local/share/applications/disc-image-studio.desktop`
 - CLI: `~/.local/bin/disc-studio`
 
+### Сборка версионированного AppImage
+```bash
+./scripts/build_appimage.sh
+# dist/DiscImageStudio-<версия>-x86_64.AppImage
+# Например: dist/DiscImageStudio-0.1.0-x86_64.AppImage
+```
+Версия берётся из `[workspace.package]` в `Cargo.toml`. Рядом создаётся симлинк `DiscImageStudio-x86_64.AppImage` для совместимости со старыми командами.
+
 ### Быстрый старт через CLI (`disc-studio`)
 ```bash
 # Проверка привода и вставленного диска
