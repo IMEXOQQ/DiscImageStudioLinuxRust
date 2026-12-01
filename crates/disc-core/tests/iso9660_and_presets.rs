@@ -101,3 +101,39 @@ fn test_presets_and_project_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_unique_preset_ids_survive_deletion() {
+    let dir = std::env::temp_dir().join(format!("dis_test_preset_ids_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = PresetStore::load_from_path(dir.join("user_presets.json"));
+
+    let first_id = store.unique_id_for_name("Мой DVD");
+    assert_eq!(first_id, "user-dvd");
+    store
+        .save_user_preset(disc_core::DiscPreset::from_params(
+            &first_id,
+            "Мой DVD",
+            "",
+            &DiscParameters::default_dvd(),
+        ))
+        .unwrap();
+    let second_id = store.unique_id_for_name("Мой DVD");
+    assert_ne!(first_id, second_id);
+    store
+        .save_user_preset(disc_core::DiscPreset::from_params(
+            &second_id,
+            "Мой DVD (2)",
+            "",
+            &DiscParameters::default_dvd(),
+        ))
+        .unwrap();
+
+    // Deleting either entry must never make a later ID collide with the remaining one.
+    store.delete_user_preset(&first_id).unwrap();
+    let next_id = store.unique_id_for_name("Мой DVD");
+    assert_ne!(next_id, second_id);
+    assert!(store.by_id(&next_id).is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

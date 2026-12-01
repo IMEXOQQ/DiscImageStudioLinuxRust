@@ -303,6 +303,28 @@ pub fn timestamped_name(prefix: &str) -> String {
     format!("{} {}", prefix, Local::now().format("%Y-%m-%d %H-%M"))
 }
 
+fn unique_display_name<I, S>(base: &str, used_names: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let base = base.trim();
+    let used: Vec<String> = used_names
+        .into_iter()
+        .map(|name| name.as_ref().trim().to_lowercase())
+        .collect();
+    if !used.contains(&base.to_lowercase()) {
+        return base.to_string();
+    }
+    for index in 2.. {
+        let candidate = format!("{base} ({index})");
+        if !used.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
 fn send_desktop_notification(summary: &str, body: &str) {
     let sum = summary.to_string();
     let msg = body.to_string();
@@ -735,11 +757,23 @@ impl StudioApp {
 
     pub fn start_project_with_preset(&mut self, preset_id: &str, project_name: &str) {
         let pal = self.palette();
-        let name = if project_name.trim().is_empty() {
+        let base_name = if project_name.trim().is_empty() {
             timestamped_name(self.launcher_family.label())
         } else {
             project_name.trim().to_string()
         };
+        let name = unique_display_name(
+            &base_name,
+            self.recents
+                .entries()
+                .iter()
+                .map(|entry| entry.name.clone())
+                .chain(
+                    self.has_active_project
+                        .then(|| self.project.name.clone()),
+                ),
+        );
+        self.launcher_project_name = name.clone();
         let preset_opt = self.preset_store.by_id(preset_id).cloned();
         let family = preset_opt
             .as_ref()
@@ -1834,26 +1868,17 @@ impl StudioApp {
 
     pub fn save_calibration_as_preset(&mut self) -> Option<String> {
         let pal = self.palette();
-        let name = if self.new_preset_name.trim().is_empty() {
+        let base_name = if self.new_preset_name.trim().is_empty() {
             timestamped_name(&format!("Пресет {}", self.calib_params.family.label()))
         } else {
             self.new_preset_name.trim().to_string()
         };
-        let slug: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        let id = format!(
-            "user-{}-{}",
-            slug.trim_matches('-'),
-            self.preset_store.all().len() + 1
+        let name = unique_display_name(
+            &base_name,
+            self.preset_store.all().iter().map(|p| p.name.clone()),
         );
+        self.new_preset_name = name.clone();
+        let id = self.preset_store.unique_id_for_name(&name);
         let desc = if self.new_preset_desc.trim().is_empty() {
             format!(
                 "R={:.3}..{:.3} мм | c1={:.6}, c2={:.6}, c3={:.6} | {:.1}x",
@@ -3411,5 +3436,29 @@ mod tests {
         app.apply_calib_params_to_target();
         assert!(app.calib_session.boundary_rms_mm.is_some());
         assert!(app.calib_session.fine_rms_mm.is_none());
+    }
+
+    #[test]
+    fn test_project_and_preset_names_get_unique_suffixes() {
+        assert_eq!(unique_display_name("DVD", Vec::<String>::new()), "DVD");
+        assert_eq!(
+            unique_display_name("DVD", vec!["DVD".to_string()]),
+            "DVD (2)"
+        );
+        assert_eq!(
+            unique_display_name(
+                "DVD",
+                vec!["dvd".to_string(), "DVD (2)".to_string()]
+            ),
+            "DVD (3)"
+        );
+
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx, false);
+        app.start_project_with_preset("dvd-5-120mm", "Повтор");
+        assert_eq!(app.project.name, "Повтор");
+        app.start_project_with_preset("dvd-5-120mm", "Повтор");
+        assert_eq!(app.project.name, "Повтор (2)");
+        assert_eq!(app.launcher_project_name, "Повтор (2)");
     }
 }

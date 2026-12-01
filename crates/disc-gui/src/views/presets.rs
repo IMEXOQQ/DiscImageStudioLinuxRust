@@ -160,6 +160,19 @@ pub fn show_window(app: &mut StudioApp, ctx: &egui::Context) {
                         }
                     });
                 });
+
+            ui.add_space(6.0);
+            section_card(ui, &pal, "Где хранятся пользовательские пресеты", |ui| {
+                let path = disc_core::presets::app_config_dir().join("user_presets.json");
+                ui.label(
+                    egui::RichText::new(path.to_string_lossy())
+                        .monospace()
+                        .size(11.5),
+                );
+                if icon_button(ui, AppIcon::Copy, "Скопировать путь").clicked() {
+                    ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                }
+            });
         });
 
     app.show_presets_modal = open && !should_close;

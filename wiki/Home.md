@@ -56,6 +56,11 @@
 `~/.config/disc-image-studio/app_settings.json`
 
 Пользовательские пресеты сохраняются в:
-`~/.config/disc-image-studio/user_presets.json`
+`~/.config/disc-image-studio-rs/user_presets.json`
+
+Недавние проекты и автосохранение мастера калибровки находятся в том же каталоге:
+`~/.config/disc-image-studio-rs/recent_projects.json` и `autosave_calibration.json`.
+
+При создании проекта или пресета с уже существующим названием приложение автоматически добавляет числовой суффикс `(2)`, `(3)` и т. д.; ID пользовательских пресетов также остаются уникальными после удаления записей.
 
 Темы оформления (`⚙ Настройки`): `Системная` (KDE `~/.config/kdeglobals` / GTK `settings.ini`), `Breeze Dark`, `Breeze Light`, `Adwaita Dark`, `Adwaita Light`, `Nord`, `Catppuccin Mocha`, `Catppuccin Latte`.

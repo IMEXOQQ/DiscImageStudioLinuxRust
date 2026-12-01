@@ -510,6 +510,30 @@ impl PresetStore {
         self.presets.iter().find(|p| p.id == id)
     }
 
+    /// Stable unique ID that also survives deleting the most recently created preset.
+    pub fn unique_id_for_name(&self, name: &str) -> String {
+        let slug: String = name
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-');
+        let base = if slug.is_empty() { "preset" } else { slug };
+        let mut id = format!("user-{base}");
+        let mut index = 2;
+        while self.by_id(&id).is_some() {
+            id = format!("user-{base}-{index}");
+            index += 1;
+        }
+        id
+    }
+
     pub fn suggest_for_media(&self, media_type: &str, media_id: Option<&str>) -> Option<&DiscPreset> {
         if let Some(mid) = media_id {
             let mid_up = mid.to_ascii_uppercase();
