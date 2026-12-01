@@ -31,7 +31,6 @@
 **/*.tif
 **/*.tiff
 !assets/disc-image-studio.png
-!assets/dvd-proof.jpg
 !images/
 !images/*.png
 !images/*.jpg
