@@ -1,0 +1,34 @@
+DiscImageStudio AppImage — third-party burn tools
+=================================================
+
+This AppImage may bundle the following unmodified host-built programs so that
+optical-disc burning does not require users to install them separately:
+
+* dvd+rw-tools (growisofs, dvd+rw-mediainfo, dvd+rw-format), GPL-2.0
+  Upstream: http://fy.chalmers.se/~appro/linux/DVD+RW/tools/
+  Source mirror: https://sources.debian.org/src/dvd+rw-tools/
+
+* cdrskin and libburn, GPL-2.0-or-later
+  Upstream: https://libburnia-project.org/
+  Source mirrors: https://sources.debian.org/src/cdrskin/
+                  https://sources.debian.org/src/libburn/
+
+* mkisofs (cdrtools), predominantly CDDL-1.0 (some components retain their
+  original licenses)
+  Upstream: https://cdrtools.sourceforge.net/
+  Source mirror: https://sources.debian.org/src/cdrtools/
+
+* xorriso (when available on the build host), GPL-3.0-or-later
+  Upstream: https://www.gnu.org/software/xorriso/
+  Source mirror: https://sources.debian.org/src/xorriso/
+
+The full GPL-2.0, GPL-3.0, LGPL-2.1 and CDDL-1.0 license texts are included
+alongside this notice. The GCC Runtime Library Exception covering libstdc++
+and libgcc_s is included as gcc-exception-3.1.txt. libacl retains its
+LGPL-2.1-or-later license.
+Corresponding source code is available from the listed upstream projects and
+source mirrors. These tools are independent processes; DiscImageStudio invokes
+them through their ordinary command-line interfaces.
+
+The AppImage runtime is provided by the AppImage project:
+https://github.com/AppImage/type2-runtime

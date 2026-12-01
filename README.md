@@ -74,7 +74,8 @@ disc-image-studio-rs/
 
 ### Требования (Linux / Fedora / Ubuntu)
 - Rust toolchain (`rustc` + `cargo`, edition 2024)
-- Для записи/форматирования дисков: `dvd+rw-tools` (`growisofs`, `dvd+rw-mediainfo`, `dvd+rw-format`) и/или `cdrskin` / `xorriso`
+- При установке через `install.sh` для записи/форматирования дисков: `dvd+rw-tools` (`growisofs`, `dvd+rw-mediainfo`, `dvd+rw-format`) и/или `cdrskin` / `xorriso`
+- **В AppImage инструменты прожига уже включены** вместе с необходимыми сторонними библиотеками — отдельно устанавливать их не нужно. При самостоятельной упаковке они должны присутствовать на сборочной системе.
 - Для диалогов выбора файлов (резервно): `kdialog` или `zenity`
 
 ### Тесты и релизная сборка
