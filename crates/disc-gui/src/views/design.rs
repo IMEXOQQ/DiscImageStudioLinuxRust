@@ -1,6 +1,7 @@
 use eframe::egui;
 use disc_core::{DiscFamily, DitherAlgorithm};
 
+use crate::i18n::tr;
 use crate::app::{DesignSubPane, ProjectStage, StudioApp, WorkspaceMode};
 use crate::canvas::draw_multilayer_design_canvas;
 use crate::dialogs::{pick_folder, pick_image_file};
@@ -68,11 +69,11 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
             |col, ui| {
                 if col == 0 {
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut app.design_subpane, DesignSubPane::Layers, "Слои");
+                        ui.selectable_value(&mut app.design_subpane, DesignSubPane::Layers, tr("Слои"));
                         ui.selectable_value(
                             &mut app.design_subpane,
                             DesignSubPane::PreRender,
-                            "Пре-рендер / Тон",
+                            tr("Пре-рендер / Тон"),
                         );
                     });
                     ui.add_space(4.0);
@@ -91,9 +92,9 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
         }
     } else {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut app.design_subpane, DesignSubPane::Editor, "Холст");
-            ui.selectable_value(&mut app.design_subpane, DesignSubPane::Layers, "Слои");
-            ui.selectable_value(&mut app.design_subpane, DesignSubPane::PreRender, "Пре-рендер");
+            ui.selectable_value(&mut app.design_subpane, DesignSubPane::Editor, tr("Холст"));
+            ui.selectable_value(&mut app.design_subpane, DesignSubPane::Layers, tr("Слои"));
+            ui.selectable_value(&mut app.design_subpane, DesignSubPane::PreRender, tr("Пре-рендер"));
         });
         ui.separator();
         match app.design_subpane {
@@ -113,7 +114,7 @@ fn show_center_editor(app: &mut StudioApp, ui: &mut egui::Ui) {
             .add_enabled(!app.design_undo.is_empty(), |ui: &mut egui::Ui| {
                 icon_button(ui, AppIcon::Undo, "")
             })
-            .on_hover_text("Отменить (Ctrl+Z)")
+            .on_hover_text(tr("Отменить (Ctrl+Z)"))
             .clicked()
         {
             app.undo_design();
@@ -122,20 +123,22 @@ fn show_center_editor(app: &mut StudioApp, ui: &mut egui::Ui) {
             .add_enabled(!app.design_redo.is_empty(), |ui: &mut egui::Ui| {
                 icon_button(ui, AppIcon::Redo, "")
             })
-            .on_hover_text("Повторить (Ctrl+Y)")
+            .on_hover_text(tr("Повторить (Ctrl+Y)"))
             .clicked()
         {
             app.redo_design();
         }
         ui.separator();
-        ui.checkbox(&mut app.settings.show_transform_box, "Рамка")
-            .on_hover_text("Показать маркеры масштаба и вращения вокруг активного слоя");
-        ui.checkbox(&mut app.settings.show_guides, "Кольца")
-            .on_hover_text("Отобразить границы рабочей зоны R_in и R_out");
+        ui.checkbox(&mut app.settings.show_transform_box, tr("Рамка"))
+            .on_hover_text(tr("Показать маркеры масштаба и вращения вокруг активного слоя"));
+        ui.checkbox(&mut app.settings.show_guides, tr("Кольца"))
+            .on_hover_text(tr("Отобразить границы рабочей зоны R_in и R_out"));
+    });
 
-        ui.separator();
-        ui.label("Пресет:");
-        let cur_preset = app.active_preset_name();
+    ui.horizontal(|ui| {
+        ui.label(tr("Пресет:"));
+        let full_preset_name = app.active_preset_name();
+        let cur_preset = short_label(&full_preset_name, 42);
         let presets: Vec<(String, String)> = app
             .preset_store
             .all()
@@ -144,7 +147,7 @@ fn show_center_editor(app: &mut StudioApp, ui: &mut egui::Ui) {
             .collect();
         egui::ComboBox::from_id_salt("design_switch_preset")
             .selected_text(cur_preset)
-            .width(190.0)
+            .width((ui.available_width() - 12.0).clamp(220.0, 430.0))
             .show_ui(ui, |ui| {
                 for (id, label) in &presets {
                     if ui
@@ -156,7 +159,7 @@ fn show_center_editor(app: &mut StudioApp, ui: &mut egui::Ui) {
                 }
             })
             .response
-            .on_hover_text("Сменить пресет диска без пересоздания проекта");
+            .on_hover_text(crate::tf!("{}\nСменить пресет без пересоздания проекта","{}\nChange preset without recreating the project", full_preset_name));
     });
 
     if let Some(pid) = picked_preset {
@@ -205,9 +208,9 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical()
         .id_salt("design_left_layers")
         .show(ui, |ui| {
-            section_card(ui, &pal, "Слои изображений (PNG / JPG)", |ui| {
-                if icon_button(ui, AppIcon::Plus, "Добавить PNG/JPG")
-                    .on_hover_text("Добавить слой (можно перетащить файл прямо в окно)")
+            section_card(ui, &pal, tr("Слои изображений (PNG / JPG)"), |ui| {
+                if icon_button(ui, AppIcon::Plus, tr("Добавить PNG/JPG"))
+                    .on_hover_text(tr("Добавить слой (можно перетащить файл прямо в окно)"))
                     .clicked()
                 {
                     if let Some(p) = pick_image_file() {
@@ -218,7 +221,7 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                 ui.add_space(4.0);
                 if app.project.layers.is_empty() {
                     ui.label(
-                        egui::RichText::new("Нет слоёв. Добавьте или перетащите PNG/JPG.")
+                        egui::RichText::new(tr("Нет слоёв. Добавьте или перетащите PNG/JPG."))
                             .size(11.5)
                             .color(pal.text_muted),
                     );
@@ -235,13 +238,17 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                                 AppIcon::EyeOff
                             };
                             if icon_button(ui, eye_icon, "")
-                                .on_hover_text("Скрыть или показать слой")
+                                .on_hover_text(tr("Скрыть или показать слой"))
                                 .clicked()
                             {
                                 action = Some((rev_i, LayerOp::ToggleVis));
                             }
+                            let name_width = (ui.available_width() - 112.0).max(42.0);
                             if ui
-                                .selectable_label(is_sel, &layer.name)
+                                .add_sized(
+                                    [name_width, 25.0],
+                                    egui::Button::selectable(is_sel, &layer.name).truncate(),
+                                )
                                 .on_hover_text(&layer.image_path)
                                 .clicked()
                             {
@@ -249,7 +256,7 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if icon_button(ui, AppIcon::Trash, "")
-                                    .on_hover_text("Удалить слой")
+                                    .on_hover_text(tr("Удалить слой"))
                                     .clicked()
                                 {
                                     action = Some((rev_i, LayerOp::Remove));
@@ -258,7 +265,7 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                                     .add_enabled(rev_i > 0, |ui: &mut egui::Ui| {
                                         icon_button(ui, AppIcon::ArrowDown, "")
                                     })
-                                    .on_hover_text("Опустить ниже")
+                                    .on_hover_text(tr("Опустить ниже"))
                                     .clicked()
                                 {
                                     action = Some((rev_i, LayerOp::Down));
@@ -267,7 +274,7 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                                     .add_enabled(rev_i + 1 < count, |ui: &mut egui::Ui| {
                                         icon_button(ui, AppIcon::ArrowUp, "")
                                     })
-                                    .on_hover_text("Поднять выше")
+                                    .on_hover_text(tr("Поднять выше"))
                                     .clicked()
                                 {
                                     action = Some((rev_i, LayerOp::Up));
@@ -301,112 +308,114 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                 let mut discrete_edit = false;
                 let mut dirty = false;
 
-                section_card(ui, &pal, "Активный слой", |ui| {
+                section_card(ui, &pal, tr("Активный слой"), |ui| {
                     let layer = &mut app.project.layers[sel_idx];
                     dirty |= ui
                         .add(
                             egui::Slider::new(&mut layer.opacity, 0.0..=1.0)
-                                .text("Непрозрачность")
+                                .text(tr("Непрозрачность"))
                                 .fixed_decimals(2),
                         )
-                        .on_hover_text("Прозрачность слоя поверх нижних слоёв")
+                        .on_hover_text(tr("Прозрачность слоя поверх нижних слоёв"))
                         .changed();
 
                     ui.separator();
-                    ui.label(egui::RichText::new("Яркость и шум слоя").strong().size(11.5));
+                    ui.label(egui::RichText::new(tr("Яркость и шум слоя")).strong().size(11.5));
                     dirty |= ui
                         .add(
                             egui::Slider::new(&mut layer.brightness, -64.0..=64.0)
-                                .text("Яркость")
+                                .text(tr("Яркость"))
                                 .fixed_decimals(1),
                         )
-                        .on_hover_text("Индивидуальный сдвиг яркости этого слоя (-64..+64)")
+                        .on_hover_text(tr("Индивидуальный сдвиг яркости этого слоя (-64..+64)"))
                         .changed();
                     dirty |= ui
                         .add(
                             egui::Slider::new(&mut layer.contrast, 0.4..=2.5)
-                                .text("Контраст")
+                                .text(tr("Контраст"))
                                 .fixed_decimals(2),
                         )
-                        .on_hover_text("Индивидуальный контраст этого слоя (0.4..2.5)")
+                        .on_hover_text(tr("Индивидуальный контраст этого слоя (0.4..2.5)"))
                         .changed();
 
-                    let mut has_override = layer.dither_algorithm_override.is_some()
-                        || layer.dither_strength_override.is_some();
-                    if ui
-                        .checkbox(&mut has_override, "Свой дизеринг/шум слоя")
-                        .on_hover_text("Включить отдельный алгоритм и силу шума для этого слоя")
-                        .changed()
-                    {
-                        if has_override {
-                            layer.dither_algorithm_override = Some(DitherAlgorithm::ALL[0]);
-                            layer.dither_strength_override = Some(0.45);
-                        } else {
-                            layer.dither_algorithm_override = None;
-                            layer.dither_strength_override = None;
+                    if app.settings.show_advanced {
+                        let mut has_override = layer.dither_algorithm_override.is_some()
+                            || layer.dither_strength_override.is_some();
+                        if ui
+                            .checkbox(&mut has_override, tr("Свой дизеринг/шум слоя"))
+                            .on_hover_text(tr("Включить отдельный алгоритм и силу шума для этого слоя"))
+                            .changed()
+                        {
+                            if has_override {
+                                layer.dither_algorithm_override = Some(DitherAlgorithm::ALL[0]);
+                                layer.dither_strength_override = Some(0.45);
+                            } else {
+                                layer.dither_algorithm_override = None;
+                                layer.dither_strength_override = None;
+                            }
+                            dirty = true;
+                            discrete_edit = true;
                         }
-                        dirty = true;
-                        discrete_edit = true;
-                    }
-                    if has_override {
-                        let alg = layer
-                            .dither_algorithm_override
-                            .get_or_insert(DitherAlgorithm::ALL[0]);
-                        egui::ComboBox::from_id_salt("layer_dither_alg")
-                            .selected_text(alg.label_ru())
-                            .show_ui(ui, |ui| {
-                                for a in DitherAlgorithm::ALL {
-                                    if ui.selectable_value(alg, a, a.label_ru()).changed() {
-                                        dirty = true;
-                                        discrete_edit = true;
+                        if has_override {
+                            let alg = layer
+                                .dither_algorithm_override
+                                .get_or_insert(DitherAlgorithm::ALL[0]);
+                            egui::ComboBox::from_id_salt("layer_dither_alg")
+                                .selected_text(tr(alg.label_ru()))
+                                .show_ui(ui, |ui| {
+                                    for a in DitherAlgorithm::ALL {
+                                        if ui.selectable_value(alg, a, tr(a.label_ru())).changed() {
+                                            dirty = true;
+                                            discrete_edit = true;
+                                        }
                                     }
-                                }
-                            });
-                        let strg = layer.dither_strength_override.get_or_insert(0.45);
-                        dirty |= ui
-                            .add(
-                                egui::Slider::new(strg, 0.0..=1.0)
-                                    .text("Сила шума")
-                                    .fixed_decimals(2),
-                            )
-                            .on_hover_text("Амплитуда шума слоя в допустимом диапазоне 0..1")
-                            .changed();
+                                });
+                            let strg = layer.dither_strength_override.get_or_insert(0.45);
+                            dirty |= ui
+                                .add(
+                                    egui::Slider::new(strg, 0.0..=1.0)
+                                        .text(tr("Сила шума"))
+                                        .fixed_decimals(2),
+                                )
+                                .on_hover_text(tr("Амплитуда шума слоя в допустимом диапазоне 0..1"))
+                                .changed();
+                        }
                     }
 
                     ui.separator();
-                    ui.label(egui::RichText::new("Трансформация (стрелки: 0.25 мм)").strong().size(11.5));
+                    ui.label(egui::RichText::new(tr("Трансформация (стрелки: 0.25 мм)")).strong().size(11.5));
                     let t = &mut layer.transform;
                     dirty |= ui
-                        .add(egui::Slider::new(&mut t.scale, 0.05..=5.0).text("Масштаб"))
+                        .add(egui::Slider::new(&mut t.scale, 0.05..=5.0).text(tr("Масштаб")))
                         .changed();
                     dirty |= ui
-                        .add(egui::Slider::new(&mut t.rotation_deg, -180.0..=180.0).text("Поворот°"))
+                        .add(egui::Slider::new(&mut t.rotation_deg, -180.0..=180.0).text(tr("Поворот°")))
                         .changed();
                     dirty |= ui
-                        .add(egui::Slider::new(&mut t.offset_x_mm, -65.0..=65.0).text("Сдвиг X"))
+                        .add(egui::Slider::new(&mut t.offset_x_mm, -65.0..=65.0).text(tr("Сдвиг X")))
                         .changed();
                     dirty |= ui
-                        .add(egui::Slider::new(&mut t.offset_y_mm, -65.0..=65.0).text("Сдвиг Y"))
+                        .add(egui::Slider::new(&mut t.offset_y_mm, -65.0..=65.0).text(tr("Сдвиг Y")))
                         .changed();
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .checkbox(&mut t.invert_colors, "Инверсия")
-                            .on_hover_text("Инвертировать светлые/тёмные тона слоя")
+                            .checkbox(&mut t.invert_colors, tr("Инверсия"))
+                            .on_hover_text(tr("Инвертировать светлые/тёмные тона слоя"))
                             .changed()
                         {
                             dirty = true;
                             discrete_edit = true;
                         }
                         if ui
-                            .checkbox(&mut t.keep_aspect, "Пропорции")
-                            .on_hover_text("Сохранять соотношение сторон")
+                            .checkbox(&mut t.keep_aspect, tr("Пропорции"))
+                            .on_hover_text(tr("Сохранять соотношение сторон"))
                             .changed()
                         {
                             dirty = true;
                             discrete_edit = true;
                         }
-                        if icon_button(ui, AppIcon::Refresh, "Сброс")
-                            .on_hover_text("Сбросить смещение, масштаб и поворот слоя")
+                        if icon_button(ui, AppIcon::Refresh, tr("Сброс"))
+                            .on_hover_text(tr("Сбросить смещение, масштаб и поворот слоя"))
                             .clicked()
                         {
                             t.scale = 1.0;
@@ -427,11 +436,11 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
 
             if app.project.parameters.family != DiscFamily::Cd {
                 ui.add_space(6.0);
-                section_card(ui, &pal, "Гибридный диск (данные + рисунок)", |ui| {
+                section_card(ui, &pal, tr("Гибридный диск (данные + рисунок)"), |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        let _ = file_chip(ui, &pal, &app.project.data_directory, "Папка не выбрана");
+                        let _ = file_chip(ui, &pal, &app.project.data_directory, tr("Папка не выбрана"));
                         if icon_button(ui, AppIcon::FolderOpen, "")
-                            .on_hover_text("Выбрать папку с реальными файлами для ISO9660")
+                            .on_hover_text(tr("Выбрать папку с реальными файлами для ISO9660"))
                             .clicked()
                         {
                             if let Some(p) = pick_folder() {
@@ -440,22 +449,22 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                         }
                         if !app.project.data_directory.is_empty()
                             && icon_button(ui, AppIcon::Close, "")
-                                .on_hover_text("Очистить папку данных")
+                                .on_hover_text(tr("Очистить папку данных"))
                                 .clicked()
                         {
                             app.project.data_directory.clear();
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Метка:");
+                        ui.label(tr("Метка:"));
                         ui.add(
                             egui::TextEdit::singleline(&mut app.project.volume_label)
                                 .desired_width(120.0),
                         )
-                        .on_hover_text("Метка тома ISO9660/Joliet");
+                        .on_hover_text(tr("Метка тома ISO9660/Joliet"));
                     });
-                    ui.checkbox(&mut app.project.files_at_outer_ring, "Файлы по внешнему краю")
-                        .on_hover_text("Разместить файлы данных у внешнего края, а рисунок ближе к центру");
+                    ui.checkbox(&mut app.project.files_at_outer_ring, tr("Файлы по внешнему краю"))
+                        .on_hover_text(tr("Разместить файлы данных у внешнего края, а рисунок ближе к центру"));
                 });
             }
         });
@@ -466,11 +475,11 @@ fn show_prerender_and_master(app: &mut StudioApp, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical()
         .id_salt("design_right_prerender")
         .show(ui, |ui| {
-            section_card(ui, &pal, "Пре-рендер прожига", |ui| {
+            section_card(ui, &pal, tr("Пре-рендер прожига"), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    badge(ui, "Симуляция записи (dither + тон)", pal.accent);
+                    badge(ui, tr("Симуляция записи (dither + тон)"), pal.accent);
                     if app.preview_rendering {
-                        badge(ui, "Рендер...", pal.warning);
+                        badge(ui, tr("Рендер..."), pal.warning);
                     }
                 });
 
@@ -521,16 +530,16 @@ fn show_prerender_and_master(app: &mut StudioApp, ui: &mut egui::Ui) {
             let pointer_down = ui.input(|i| i.pointer.any_down());
             let mut dirty = false;
             let mut discrete_edit = false;
-            section_card(ui, &pal, "Общий тон и дизеринг (мастер)", |ui| {
+            section_card(ui, &pal, tr("Общий тон и дизеринг (мастер)"), |ui| {
                 let p = &mut app.project.parameters;
                 ui.horizontal(|ui| {
-                    ui.label("Алгоритм:");
+                    ui.label(tr("Алгоритм:"));
                     egui::ComboBox::from_id_salt("master_dither_alg")
-                        .selected_text(p.tone.algorithm.label_ru())
+                        .selected_text(tr(p.tone.algorithm.label_ru()))
                         .show_ui(ui, |ui| {
                             for alg in DitherAlgorithm::ALL {
                                 if ui
-                                    .selectable_value(&mut p.tone.algorithm, alg, alg.label_ru())
+                                    .selectable_value(&mut p.tone.algorithm, alg, tr(alg.label_ru()))
                                     .changed()
                                 {
                                     dirty = true;
@@ -539,36 +548,36 @@ fn show_prerender_and_master(app: &mut StudioApp, ui: &mut egui::Ui) {
                             }
                         })
                         .response
-                        .on_hover_text("Базовый алгоритм дизеринга для всех слоёв без переопределения");
+                        .on_hover_text(tr("Базовый алгоритм дизеринга для всех слоёв без переопределения"));
                 });
 
                 dirty |= ui
                     .add(
                         egui::Slider::new(&mut p.tone.dither_strength, 0.0..=1.0)
-                            .text("Сила шума")
+                            .text(tr("Сила шума"))
                             .fixed_decimals(2),
                     )
-                    .on_hover_text("Амплитуда шума перед квантованием тонов (0..1)")
+                    .on_hover_text(tr("Амплитуда шума перед квантованием тонов (0..1)"))
                     .changed();
                 dirty |= ui
                     .add(
                         egui::Slider::new(&mut p.tone.brightness, -64.0..=64.0)
-                            .text("Мастер яркость")
+                            .text(tr("Мастер яркость"))
                             .fixed_decimals(1),
                     )
-                    .on_hover_text("Общая яркость итоговой композиции всех слоёв (-64..+64)")
+                    .on_hover_text(tr("Общая яркость итоговой композиции всех слоёв (-64..+64)"))
                     .changed();
                 dirty |= ui
                     .add(
                         egui::Slider::new(&mut p.tone.contrast, 0.4..=2.5)
-                            .text("Мастер контраст")
+                            .text(tr("Мастер контраст"))
                             .fixed_decimals(2),
                     )
-                    .on_hover_text("Общий контраст итоговой композиции (0.4..2.5)")
+                    .on_hover_text(tr("Общий контраст итоговой композиции (0.4..2.5)"))
                     .changed();
                 if ui
-                    .checkbox(&mut p.tone.srgb_linearization, "sRGB гамма")
-                    .on_hover_text("Перевод в линейную яркость перед дизерингом для ровных полутонов")
+                    .checkbox(&mut p.tone.srgb_linearization, tr("sRGB гамма"))
+                    .on_hover_text(tr("Перевод в линейную яркость перед дизерингом для ровных полутонов"))
                     .changed()
                 {
                     dirty = true;
@@ -577,18 +586,18 @@ fn show_prerender_and_master(app: &mut StudioApp, ui: &mut egui::Ui) {
 
                 if p.family == DiscFamily::BluRay {
                     if ui
-                        .checkbox(&mut p.bluray_invert_mapping, "Инверсия отражения BD")
-                        .on_hover_text("Поменять светлые/тёмные биты для Blu-ray носителя")
+                        .checkbox(&mut p.bluray_invert_mapping, tr("Инверсия отражения BD"))
+                        .on_hover_text(tr("Поменять светлые/тёмные биты для Blu-ray носителя"))
                         .changed()
                     {
                         dirty = true;
                         discrete_edit = true;
                     }
                 } else if p.family == DiscFamily::Cd {
-                    ui.checkbox(&mut app.project.cd_interleave, "CD CIRC интерливинг")
-                        .on_hover_text("Обязательное перемежение кадров ECMA-130 для CD Audio");
-                    ui.checkbox(&mut app.project.write_cue, "Создавать .cue")
-                        .on_hover_text("Сохранять CUE-разметку рядом с WAV-файлом");
+                    ui.checkbox(&mut app.project.cd_interleave, tr("CD CIRC интерливинг"))
+                        .on_hover_text(tr("Обязательное перемежение кадров ECMA-130 для CD Audio"));
+                    ui.checkbox(&mut app.project.write_cue, tr("Создавать .cue"))
+                        .on_hover_text(tr("Сохранять CUE-разметку рядом с WAV-файлом"));
                 }
             });
 
@@ -599,13 +608,23 @@ fn show_prerender_and_master(app: &mut StudioApp, ui: &mut egui::Ui) {
 
             ui.add_space(8.0);
             let ready_for_gen = !app.project.layers.is_empty();
-            if next_step_button(ui, &pal, ready_for_gen, "Далее: Генерация и проверка")
-                .on_hover_text("Перейти к сборке ISO/WAV образа и проверке Readback")
+            if next_step_button(ui, &pal, ready_for_gen, tr("Далее: Генерация и проверка"))
+                .on_hover_text(tr("Перейти к сборке ISO/WAV образа и проверке Readback"))
                 .clicked()
             {
                 app.mode = WorkspaceMode::Project(ProjectStage::Generate);
             }
         });
+}
+
+fn short_label(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut shortened: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    shortened.push('…');
+    shortened
 }
 
 enum LayerOp {

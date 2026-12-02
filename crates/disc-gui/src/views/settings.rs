@@ -3,7 +3,9 @@ use eframe::egui;
 use disc_burn::BurnTool;
 use disc_core::logging;
 
+use crate::i18n::tr;
 use crate::app::StudioApp;
+use crate::i18n::Language;
 use crate::icons::{icon_button, AppIcon};
 use crate::theme::{section_card, ThemePreset};
 
@@ -13,15 +15,33 @@ pub fn show_window(app: &mut StudioApp, ctx: &egui::Context) {
     let mut changed = false;
     let mut open_logs_modal = false;
 
-    egui::Window::new("Настройки приложения")
+    egui::Window::new(tr("Настройки приложения"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_width(460.0)
+        .default_width(500.0)
         .show(ctx, |ui| {
-            section_card(ui, &pal, "Оформление и цветовые схемы Linux", |ui| {
+            section_card(ui, &pal, tr("Язык / Language"), |ui| {
+                egui::ComboBox::from_id_salt("settings_language_combo")
+                    .selected_text(app.settings.language.label())
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for language in Language::ALL {
+                            if ui
+                                .selectable_value(&mut app.settings.language, language, language.label())
+                                .clicked()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+
+            ui.add_space(6.0);
+
+            section_card(ui, &pal, tr("Оформление и цветовые схемы Linux"), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Тема:");
+                    ui.label(tr("Тема:"));
                     egui::ComboBox::from_id_salt("settings_theme_combo")
                         .selected_text(app.settings.theme.label_ru())
                         .width(270.0)
@@ -33,7 +53,7 @@ pub fn show_window(app: &mut StudioApp, ctx: &egui::Context) {
                                         preset,
                                         preset.label_ru(),
                                     )
-                                    .on_hover_text("Применить тему оформления")
+                                    .on_hover_text(tr("Применить тему оформления"))
                                     .clicked()
                                 {
                                     changed = true;
@@ -43,7 +63,7 @@ pub fn show_window(app: &mut StudioApp, ctx: &egui::Context) {
                 });
                 ui.label(
                     egui::RichText::new(
-                        "«Системная» читает тему KDE Plasma (kdeglobals) или GTK (settings.ini).",
+                        tr("«Системная» читает тему KDE Plasma (kdeglobals) или GTK (settings.ini)."),
                     )
                     .size(11.0)
                     .color(pal.text_muted),
@@ -52,36 +72,54 @@ pub fn show_window(app: &mut StudioApp, ctx: &egui::Context) {
 
             ui.add_space(6.0);
 
-            section_card(ui, &pal, "Редактор дизайна и панели", |ui| {
+            section_card(ui, &pal, tr("Режим интерфейса"), |ui| {
+                changed |= ui
+                    .checkbox(&mut app.settings.show_advanced, tr("Расширенные настройки"))
+                    .on_hover_text(tr("Показать инженерные параметры записи, калибровки и диагностики"))
+                    .changed();
+                ui.label(
+                    egui::RichText::new(if app.settings.show_advanced {
+                        tr("Показаны все параметры для отладки привода и носителя.")
+                    } else {
+                        tr("Основные действия доступны сразу, технические параметры скрыты.")
+                    })
+                    .size(11.0)
+                    .color(pal.text_muted),
+                );
+            });
+
+            ui.add_space(6.0);
+
+            section_card(ui, &pal, tr("Редактор дизайна и панели"), |ui| {
                 changed |= ui
                     .checkbox(
                         &mut app.settings.show_guides,
-                        "Показывать кольца R_in / R_out и границы",
+                        tr("Показывать кольца R_in / R_out и границы"),
                     )
-                    .on_hover_text("Отображать внутреннюю и внешнюю рабочие зоны записи на диске")
+                    .on_hover_text(tr("Отображать внутреннюю и внешнюю рабочие зоны записи на диске"))
                     .changed();
                 changed |= ui
                     .checkbox(
                         &mut app.settings.show_transform_box,
-                        "Показывать рамку трансформации слоя",
+                        tr("Показывать рамку трансформации слоя"),
                     )
-                    .on_hover_text("Рамка с ручками масштабирования и вращения вокруг активного слоя")
+                    .on_hover_text(tr("Рамка с ручками масштабирования и вращения вокруг активного слоя"))
                     .changed();
                 changed |= ui
                     .checkbox(
                         &mut app.settings.show_loupe,
-                        "Включить лупу пре-рендера (3x при наведении)",
+                        tr("Включить лупу пре-рендера (3x при наведении)"),
                     )
-                    .on_hover_text("Увеличенное окно контроля дизеринга на превью прожига")
+                    .on_hover_text(tr("Увеличенное окно контроля дизеринга на превью прожига"))
                     .changed();
 
                 ui.add_space(4.0);
-                if icon_button(ui, AppIcon::Refresh, "Сбросить ширину панелей")
-                    .on_hover_text("Вернуть стандартную ширину левой и правой колонок")
+                if icon_button(ui, AppIcon::Refresh, tr("Сбросить ширину панелей"))
+                    .on_hover_text(tr("Вернуть стандартную ширину левой и правой колонок"))
                     .clicked()
                 {
-                    app.settings.left_panel_width = 268.0;
-                    app.settings.right_panel_width = 300.0;
+                    app.settings.left_panel_width = 292.0;
+                    app.settings.right_panel_width = 312.0;
                     app.settings.calib_left_width = 335.0;
                     changed = true;
                 }
@@ -89,56 +127,59 @@ pub fn show_window(app: &mut StudioApp, ctx: &egui::Context) {
 
             ui.add_space(6.0);
 
-            section_card(ui, &pal, "Запись и привод по умолчанию", |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Утилита:");
-                    egui::ComboBox::from_id_salt("settings_burn_tool")
-                        .selected_text(app.settings.default_burn_tool.label_ru())
-                        .show_ui(ui, |ui| {
-                            for tool in BurnTool::ALL {
-                                if ui
-                                    .selectable_value(
-                                        &mut app.settings.default_burn_tool,
-                                        tool,
-                                        tool.label_ru(),
-                                    )
-                                    .clicked()
-                                {
-                                    changed = true;
+            section_card(ui, &pal, tr("Запись"), |ui| {
+                if app.settings.show_advanced {
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Утилита по умолчанию:"));
+                        egui::ComboBox::from_id_salt("settings_burn_tool")
+                            .selected_text(tr(app.settings.default_burn_tool.label_ru()))
+                            .show_ui(ui, |ui| {
+                                for tool in BurnTool::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut app.settings.default_burn_tool,
+                                            tool,
+                                            tr(tool.label_ru()),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.burn_tool = tool;
+                                        changed = true;
+                                    }
                                 }
-                            }
-                        });
-                });
+                            });
+                    });
+                }
                 changed |= ui
-                    .checkbox(&mut app.settings.auto_eject, "Автоматически извлекать диск (eject) после записи")
-                    .on_hover_text("Открыть лоток привода по завершении успешной записи")
+                    .checkbox(&mut app.settings.auto_eject, tr("Извлекать диск после успешной записи"))
+                    .on_hover_text(tr("Открыть лоток привода по завершении успешной записи"))
                     .changed();
             });
 
             ui.add_space(6.0);
 
-            section_card(ui, &pal, "Логирование и диагностика", |ui| {
+            section_card(ui, &pal, tr("Логирование и диагностика"), |ui| {
                 let log_dir = logging::logs_dir();
                 ui.label(
-                    egui::RichText::new(format!("Папка логов: {}", log_dir.display()))
+                    egui::RichText::new(crate::tf!("Папка логов: {}","Log folder: {}", log_dir.display()))
                         .size(11.0)
                         .color(pal.text_muted),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    if icon_button(ui, AppIcon::Terminal, "Просмотр журнала")
-                        .on_hover_text("Показать последние события из файла лога")
+                    if icon_button(ui, AppIcon::Terminal, tr("Просмотр журнала"))
+                        .on_hover_text(tr("Показать последние события из файла лога"))
                         .clicked()
                     {
                         open_logs_modal = true;
                     }
-                    if icon_button(ui, AppIcon::FolderOpen, "Открыть папку логов")
-                        .on_hover_text("Открыть каталог журналов в файловом менеджере")
+                    if icon_button(ui, AppIcon::FolderOpen, tr("Открыть папку логов"))
+                        .on_hover_text(tr("Открыть каталог журналов в файловом менеджере"))
                         .clicked()
                     {
                         let _ = Command::new("xdg-open").arg(&log_dir).spawn();
                     }
-                    if icon_button(ui, AppIcon::Copy, "Скопировать отчёт")
-                        .on_hover_text("Скопировать последние 80 строк лога в буфер обмена")
+                    if icon_button(ui, AppIcon::Copy, tr("Скопировать отчёт"))
+                        .on_hover_text(tr("Скопировать последние 80 строк лога в буфер обмена"))
                         .clicked()
                     {
                         let tail = logging::read_recent_logs(80).join("\n");
@@ -161,7 +202,7 @@ pub fn show_logs_window(app: &mut StudioApp, ctx: &egui::Context) {
     let mut open = app.show_logs_modal;
     let pal = app.palette();
 
-    egui::Window::new("Системный журнал (логи)")
+    egui::Window::new(tr("Системный журнал (логи)"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -176,8 +217,8 @@ pub fn show_logs_window(app: &mut StudioApp, ctx: &egui::Context) {
                         .color(pal.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, AppIcon::Copy, "Копировать")
-                        .on_hover_text("Скопировать журнал в буфер обмена")
+                    if icon_button(ui, AppIcon::Copy, tr("Копировать"))
+                        .on_hover_text(tr("Скопировать журнал в буфер обмена"))
                         .clicked()
                     {
                         let text = logging::read_recent_logs(200).join("\n");
@@ -189,7 +230,7 @@ pub fn show_logs_window(app: &mut StudioApp, ctx: &egui::Context) {
 
             let lines = logging::read_recent_logs(180);
             let body = if lines.is_empty() {
-                "Журнал пока пуст.".to_string()
+                tr("Журнал пока пуст.").to_string()
             } else {
                 lines.join("\n")
             };

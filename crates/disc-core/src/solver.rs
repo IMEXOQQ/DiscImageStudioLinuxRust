@@ -4099,12 +4099,16 @@ pub struct CalibrationSession {
     pub boundary_rms_mm: Option<f64>,
     #[serde(default)]
     pub fine_rms_mm: Option<f64>,
+    #[serde(default)]
+    pub calibrated_pattern: Option<CalibrationPattern>,
+    #[serde(default)]
+    pub calibrated_parameters: Option<DiscParameters>,
 }
 
 impl Default for CalibrationSession {
     fn default() -> Self {
         Self {
-            schema_version: 4,
+            schema_version: 5,
             pattern: CalibrationPattern::Coarse,
             photo_path: String::new(),
             outer_points: Vec::new(),
@@ -4126,6 +4130,8 @@ impl Default for CalibrationSession {
             coarse_rms_mm: None,
             boundary_rms_mm: None,
             fine_rms_mm: None,
+            calibrated_pattern: None,
+            calibrated_parameters: None,
         }
     }
 }
@@ -4133,6 +4139,24 @@ impl Default for CalibrationSession {
 impl CalibrationSession {
     pub fn autosave_path() -> PathBuf {
         app_config_dir().join("autosave_calibration.json")
+    }
+
+    pub fn accept_parameters(&mut self, parameters: DiscParameters) {
+        self.calibrated_pattern = Some(self.pattern);
+        self.calibrated_parameters = Some(parameters);
+    }
+
+    pub fn accepted_parameters(&self) -> Option<&DiscParameters> {
+        let succeeded = match self.calibrated_pattern? {
+            CalibrationPattern::Coarse => self.coarse_rms_mm.is_some(),
+            CalibrationPattern::Boundary => self.boundary_rms_mm.is_some(),
+            CalibrationPattern::Fine => self.fine_rms_mm.is_some(),
+        };
+        if succeeded {
+            self.calibrated_parameters.as_ref()
+        } else {
+            None
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

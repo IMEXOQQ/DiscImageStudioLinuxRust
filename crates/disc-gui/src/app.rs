@@ -44,6 +44,7 @@ use disc_core::{
 use crate::canvas::{
     DesignCanvasState, LayerDrawItem, PhotoCanvasState, PhotoContourKind,
 };
+use crate::i18n::{set_language, tr};
 use crate::icons::{icon_button, paint_icon, AppIcon};
 use crate::theme::{apply_theme, badge, setup_fonts, AppSettings, ThemePalette};
 use crate::views;
@@ -64,9 +65,9 @@ impl ProjectStage {
 
     pub fn label_ru(self) -> &'static str {
         match self {
-            ProjectStage::Design => "1. Дизайн",
-            ProjectStage::Generate => "2. Генерация",
-            ProjectStage::Burn => "3. Запись",
+            ProjectStage::Design => tr("1. Дизайн"),
+            ProjectStage::Generate => tr("2. Генерация"),
+            ProjectStage::Burn => tr("3. Запись"),
         }
     }
 }
@@ -89,10 +90,10 @@ impl CalibStage {
 
     pub fn label_ru(self) -> &'static str {
         match self {
-            CalibStage::SetupAndTarget => "1. Мишень",
-            CalibStage::PhotoRectify => "2. Перспектива",
-            CalibStage::PatternTrace => "3. Разметка",
-            CalibStage::SavePreset => "4. Пресет",
+            CalibStage::SetupAndTarget => tr("1. Мишень"),
+            CalibStage::PhotoRectify => tr("2. Перспектива"),
+            CalibStage::PatternTrace => tr("3. Разметка"),
+            CalibStage::SavePreset => tr("4. Пресет"),
         }
     }
 }
@@ -342,14 +343,18 @@ impl StudioApp {
 
     pub fn new_with_ctx(egui_ctx: egui::Context, probe_drives_on_start: bool) -> Self {
         let settings = AppSettings::load();
+        set_language(settings.language);
         setup_fonts(&egui_ctx);
         apply_theme(&egui_ctx, settings.theme);
 
         let (tx, rx) = mpsc::channel();
         let preset_store = PresetStore::load_default();
         let recents = RecentProjectsStore::load_default();
+        #[cfg(not(test))]
         let calib_session = CalibrationSession::load(&CalibrationSession::autosave_path())
             .unwrap_or_default();
+        #[cfg(test)]
+        let calib_session = CalibrationSession::default();
 
         // Persistent latest-wins async Burn Pre-render worker
         let preview_slot = Arc::new((Mutex::new(None::<PreviewJob>), Condvar::new()));
@@ -423,8 +428,11 @@ impl StudioApp {
             default_project.parameters = p.apply_to(&default_project.parameters);
             default_project.preset_id = p.id.clone();
         }
-        let calib_gen_params = default_project.parameters.clone();
-        let calib_params = calib_gen_params.clone();
+        let calib_gen_params = calib_session.parameters.clone();
+        let calib_params = calib_session
+            .accepted_parameters()
+            .cloned()
+            .unwrap_or_else(|| calib_gen_params.clone());
         let calib_snap_ray = calib_session.pattern == CalibrationPattern::Coarse;
 
         let mut boundary_segs: Vec<CurveTraceSegment> = Vec::new();
@@ -499,10 +507,10 @@ impl StudioApp {
             was_transform_interacting: false,
             max_test_sectors: 0,
             gen_percent: 0.0,
-            gen_status: "Готов к сборке образа".into(),
+            gen_status: tr("Готов к сборке образа").into(),
             readback_path: String::new(),
             readback_tex: None,
-            readback_status: "Выберите сгенерированный .iso или .wav".into(),
+            readback_status: tr("Выберите сгенерированный .iso или .wav").into(),
             readback_deinterleave: true,
             calib_gen_params,
             calib_params,
@@ -539,8 +547,8 @@ impl StudioApp {
             calib_last_fit: None,
             calib_last_rotation_rad: 0.0,
             calib_fit_cubic: true,
-            calib_status: "Шаг 1: выберите или запишите мишень.".into(),
-            new_preset_name: timestamped_name("Пресет DVD"),
+            calib_status: tr("Шаг 1: выберите или запишите мишень.").into(),
+            new_preset_name: timestamped_name(tr("Пресет DVD")),
             new_preset_desc: String::new(),
             last_saved_preset_id: None,
             calib_burn_speed: 4.0,
@@ -577,10 +585,8 @@ impl StudioApp {
     }
 
     pub fn apply_and_save_settings(&mut self, ctx: &egui::Context) {
+        set_language(self.settings.language);
         apply_theme(ctx, self.settings.theme);
-        self.burn_tool = self.settings.default_burn_tool;
-        self.burn_speed_policy = self.settings.speed_policy;
-        self.burn_fifo_mb = self.settings.burn_fifo_mb;
         self.auto_eject = self.settings.auto_eject;
         self.mark_preview_dirty();
         self.settings.save();
@@ -601,7 +607,7 @@ impl StudioApp {
         self.preset_store
             .by_id(&self.project.preset_id)
             .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Пользовательский".into())
+            .unwrap_or_else(|| tr("Пользовательский").into())
     }
 
     // -------------------------------------------------------------------------
@@ -646,7 +652,7 @@ impl StudioApp {
             self.project.parameters = prev.parameters;
             self.selected_layer_id = prev.selected_layer_id;
             self.mark_preview_dirty();
-            self.notify("Отмена действия (Undo)", pal.text_muted);
+            self.notify(tr("Отмена действия (Undo)"), pal.text_muted);
         }
     }
 
@@ -662,7 +668,7 @@ impl StudioApp {
             self.project.parameters = nxt.parameters;
             self.selected_layer_id = nxt.selected_layer_id;
             self.mark_preview_dirty();
-            self.notify("Повтор действия (Redo)", pal.text_muted);
+            self.notify(tr("Повтор действия (Redo)"), pal.text_muted);
         }
     }
 
@@ -710,7 +716,7 @@ impl StudioApp {
             self.calib_boundary_segments = prev.boundary_segments;
             self.calib_fine_arms = prev.fine_arms;
             self.calib_show_photo_circles = false;
-            self.notify("Калибровка: отмена (Undo)", pal.text_muted);
+            self.notify(tr("Калибровка: отмена (Undo)"), pal.text_muted);
         }
     }
 
@@ -729,7 +735,7 @@ impl StudioApp {
             self.calib_session.band_edges = nxt.band_edges;
             self.calib_boundary_segments = nxt.boundary_segments;
             self.calib_fine_arms = nxt.fine_arms;
-            self.notify("Калибровка: повтор (Redo)", pal.text_muted);
+            self.notify(tr("Калибровка: повтор (Redo)"), pal.text_muted);
         }
     }
 
@@ -743,7 +749,7 @@ impl StudioApp {
     }
 
     pub fn open_new_calib_modal(&mut self) {
-        self.new_preset_name = timestamped_name(&format!("Калибр. {}", self.calib_gen_params.family.label()));
+        self.new_preset_name = timestamped_name(&crate::tf!("Калибр. {}","Calibration {}", self.calib_gen_params.family.label()));
         self.show_new_calib_modal = true;
     }
 
@@ -796,7 +802,7 @@ impl StudioApp {
         self.show_new_project_modal = false;
         self.mark_preview_dirty();
         self.mode = WorkspaceMode::Project(ProjectStage::Design);
-        self.notify(format!("Открыт проект «{}»", name), pal.success);
+        self.notify(crate::tf!("Открыт проект «{}»","Opened project “{}”", name), pal.success);
     }
 
     pub fn apply_preset_burn_hints(&mut self, preset: &DiscPreset) {
@@ -824,12 +830,12 @@ impl StudioApp {
         }
     }
 
-    pub fn save_burn_hints_to_current_preset(&mut self) {
+    pub fn save_burn_hints_to_current_preset(&mut self) -> bool {
         let pal = self.palette();
         let pid = self.project.preset_id.clone();
         let Some(mut preset) = self.preset_store.by_id(&pid).cloned() else {
-            self.notify("Активный пресет не найден", pal.warning);
-            return;
+            self.notify(tr("Активный пресет не найден"), pal.warning);
+            return false;
         };
         let speed_val = match self.burn_speed_policy {
             SpeedPolicy::Custom(v) | SpeedPolicy::Exact(v) if v.is_finite() && v > 0.0 => Some(v),
@@ -855,9 +861,88 @@ impl StudioApp {
             }
         }
         match self.preset_store.save_user_preset(preset) {
-            Ok(()) => self.notify("Скорость и бэкенд сохранены в пресет", pal.success),
-            Err(e) => self.notify(e.to_string(), pal.danger),
+            Ok(()) => {
+                self.notify(tr("Настройки записи сохранены в пресет"), pal.success);
+                true
+            }
+            Err(e) => {
+                self.notify(e.to_string(), pal.danger);
+                false
+            }
         }
+    }
+
+    pub fn apply_burn_benchmark_entry(&mut self, entry: &BackendBenchmarkEntry) {
+        self.burn_tool = entry.tool;
+        self.burn_speed_policy = entry.speed_policy;
+        self.burn_fifo_mb = entry.fifo_mb;
+        if let SpeedPolicy::Custom(speed) | SpeedPolicy::Exact(speed) = entry.speed_policy {
+            self.burn_custom_speed = speed;
+            self.calib_burn_speed = speed;
+        }
+    }
+
+    pub fn apply_speed_analysis_recommendation(&mut self) -> bool {
+        let Some(report) = self.speed_analysis.as_ref().filter(|report| report.throttled) else {
+            return false;
+        };
+        self.burn_tool = report.recommended_tool;
+        self.burn_speed_policy = report.recommended_policy;
+        self.burn_fifo_mb = 64;
+        if let SpeedPolicy::Custom(speed) | SpeedPolicy::Exact(speed) = report.recommended_policy {
+            self.burn_custom_speed = speed;
+            self.calib_burn_speed = speed;
+        }
+        true
+    }
+
+    pub fn auto_select_burn_configuration(&mut self, family: DiscFamily) -> bool {
+        let pal = self.palette();
+        let bg_suspended = self
+            .media_info
+            .as_ref()
+            .and_then(|media| media.bg_format_status.as_deref())
+            .map(|status| status.eq_ignore_ascii_case("suspended"))
+            .unwrap_or(false);
+        if bg_suspended {
+            self.notify(
+                tr("Сначала нажмите «Подготовить RW» — после этого автоподбор сможет выбрать скорость"),
+                pal.warning,
+            );
+            return false;
+        }
+
+        let applied = if self.apply_speed_analysis_recommendation() {
+            true
+        } else {
+            self.run_speed_backend_benchmark(family);
+            self.bench_results
+                .iter()
+                .find(|entry| entry.recommended)
+                .cloned()
+                .map(|entry| {
+                    self.apply_burn_benchmark_entry(&entry);
+                })
+                .is_some()
+        };
+        if !applied {
+            self.notify(
+                tr("Не удалось подобрать настройки автоматически. Проверьте диск и установленные инструменты записи"),
+                pal.warning,
+            );
+            return false;
+        }
+
+        let saved = self.save_burn_hints_to_current_preset();
+        self.notify(
+            if saved {
+                tr("Настройки записи подобраны и сохранены в пресет")
+            } else {
+                tr("Настройки записи подобраны, но пресет сохранить не удалось")
+            },
+            if saved { pal.success } else { pal.warning },
+        );
+        saved
     }
 
     /// Reads `total_sectors` from the inserted optical medium (if probed and > 0) into calibration parameters.
@@ -912,11 +997,11 @@ impl StudioApp {
                 self.calib_params = self.calib_gen_params.clone();
                 self.apply_preset_burn_hints(&p);
                 if !from_modal || self.new_preset_name.trim().is_empty() {
-                    self.new_preset_name = timestamped_name(&format!("{} (Калибр.)", p.family.label()));
+                    self.new_preset_name = timestamped_name(&crate::tf!("{} (Калибр.)","{} (Calibration)", p.family.label()));
                 }
             }
         } else if !from_modal || self.new_preset_name.trim().is_empty() {
-            self.new_preset_name = timestamped_name(&format!("Калибр. {}", self.calib_gen_params.family.label()));
+            self.new_preset_name = timestamped_name(&crate::tf!("Калибр. {}","Calibration {}", self.calib_gen_params.family.label()));
         }
         self.calib_dvd_compat_user_chosen = false;
         self.calib_sectors_user_edited = false;
@@ -943,7 +1028,7 @@ impl StudioApp {
             self.project.preset_id = p.id.clone();
             self.apply_preset_burn_hints(&p);
             self.mark_preview_dirty();
-            self.notify(format!("Применён пресет: {}", p.name), pal.success);
+            self.notify(crate::tf!("Применён пресет: {}","Preset applied: {}", p.name), pal.success);
         }
     }
 
@@ -962,7 +1047,7 @@ impl StudioApp {
         if let Some(entry) = self.layer_cache.get(&key) {
             return Ok((entry.rgba.1, entry.rgba.2));
         }
-        let img = image::open(path).map_err(|e| format!("Ошибка открытия изображения: {}", e))?;
+        let img = image::open(path).map_err(|e| crate::tf!("Ошибка открытия изображения: {}","Could not open image: {}", e))?;
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
         let entry = LayerCacheEntry {
@@ -983,7 +1068,7 @@ impl StudioApp {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("Слой")
+                    .unwrap_or(tr("Слой"))
                     .to_string();
                 let layer = ImageLayer {
                     id: id.clone(),
@@ -1001,7 +1086,7 @@ impl StudioApp {
                 self.project.image_path = path.to_string_lossy().to_string();
                 self.selected_layer_id = Some(id);
                 self.mark_preview_dirty();
-                self.notify(format!("Добавлен слой ({}×{})", w, h), pal.success);
+                self.notify(crate::tf!("Добавлен слой ({}×{})","Layer added ({}×{})", w, h), pal.success);
             }
             Err(e) => self.notify(e, pal.danger),
         }
@@ -1049,7 +1134,7 @@ impl StudioApp {
             let name = p
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("Слой 1")
+                .unwrap_or(tr("Слой 1"))
                 .to_string();
             let id = self.next_layer_id();
             self.project.layers.push(ImageLayer {
@@ -1163,7 +1248,7 @@ impl StudioApp {
             }
             if let Some(err) = out.error {
                 let pal = self.palette();
-                self.notify(format!("Превью: {}", err), pal.warning);
+                self.notify(crate::tf!("Превью: {}","Preview: {}", err), pal.warning);
                 continue;
             }
             if out.seq >= self.preview_seq.saturating_sub(1) && !out.rgba.is_empty() {
@@ -1249,9 +1334,9 @@ impl StudioApp {
                 self.has_active_project = true;
                 self.mark_preview_dirty();
                 self.mode = WorkspaceMode::Project(ProjectStage::Design);
-                self.notify("Проект загружен", pal.success);
+                self.notify(tr("Проект загружен"), pal.success);
             }
-            Err(e) => self.notify(format!("Ошибка открытия проекта: {}", e), pal.danger),
+            Err(e) => self.notify(crate::tf!("Ошибка открытия проекта: {}","Could not open project: {}", e), pal.danger),
         }
     }
 
@@ -1263,9 +1348,9 @@ impl StudioApp {
                 let _ = self
                     .recents
                     .add(path, &self.project.name, self.project.parameters.family);
-                self.notify("Проект сохранён", pal.success);
+                self.notify(tr("Проект сохранён"), pal.success);
             }
-            Err(e) => self.notify(format!("Ошибка сохранения проекта: {}", e), pal.danger),
+            Err(e) => self.notify(crate::tf!("Ошибка сохранения проекта: {}","Could not save project: {}", e), pal.danger),
         }
     }
 
@@ -1339,13 +1424,12 @@ impl StudioApp {
                 self.calib_rect_rgba = None;
                 self.calib_session.fine_ring_radii_mm.clear();
                 self.calib_fine_predicted_rings.clear();
-                self.calib_status = format!(
-                    "Фото {}×{}: расставьте точки по краю и отверстию, затем нажмите «Рассчитать контуры».",
+                self.calib_status = crate::tf!("Фото {}×{}: расставьте точки по краю и отверстию, затем нажмите «Рассчитать контуры».","Photo {}×{}: place points on the edge and center hole, then click “Calculate outlines”.",
                     w, h
                 );
-                self.notify(format!("Фото {}×{} загружено", w, h), pal.success);
+                self.notify(crate::tf!("Фото {}×{} загружено","Photo {}×{} loaded", w, h), pal.success);
             }
-            Err(e) => self.notify(format!("Ошибка фото: {}", e), pal.danger),
+            Err(e) => self.notify(crate::tf!("Ошибка фото: {}","Photo error: {}", e), pal.danger),
         }
     }
 
@@ -1363,7 +1447,7 @@ impl StudioApp {
     pub fn run_cv_auto_contours(&mut self) {
         let pal = self.palette();
         let Some((ref raw, w, h)) = self.calib_photo_rgba else {
-            self.notify("Сначала загрузите фото диска", pal.warning);
+            self.notify(tr("Сначала загрузите фото диска"), pal.warning);
             return;
         };
         match auto_detect_disc_contours(
@@ -1379,7 +1463,7 @@ impl StudioApp {
                 self.calib_session.hole_points = hole;
                 self.recompute_calibration_circles();
                 self.calib_show_photo_circles = true;
-                self.notify("Контуры диска определены (CV)", pal.success);
+                self.notify(tr("Контуры диска определены (CV)"), pal.success);
             }
             Err(e) => self.notify(e.to_string(), pal.danger),
         }
@@ -1394,7 +1478,7 @@ impl StudioApp {
     pub fn rectify_calibration_photo(&mut self, ctx: &egui::Context) {
         let pal = self.palette();
         if self.calib_photo_rgba.is_none() {
-            self.notify("Сначала выберите фотографию диска", pal.warning);
+            self.notify(tr("Сначала выберите фотографию диска"), pal.warning);
             return;
         }
         self.recompute_calibration_circles();
@@ -1425,14 +1509,14 @@ impl StudioApp {
                         self.calib_rect_canvas = PhotoCanvasState::default();
                         self.calib_show_predicted = false;
                         self.mode = WorkspaceMode::CalibrationWizard(CalibStage::PatternTrace);
-                        self.calib_status = "Перспектива выровнена. Разметьте точки мишени.".into();
-                        self.notify("Перспектива диска выровнена", pal.success);
+                        self.calib_status = tr("Перспектива выровнена. Разметьте точки мишени.").into();
+                        self.notify(tr("Перспектива диска выровнена"), pal.success);
                     }
                     Err(e) => self.notify(e.to_string(), pal.danger),
                 }
             }
             Err(e) => {
-                self.calib_status = format!("Недостаточно точек контура: {}", e);
+                self.calib_status = crate::tf!("Недостаточно точек контура: {}","Not enough outline points: {}", e);
                 self.notify(e.to_string(), pal.warning);
             }
         }
@@ -1470,7 +1554,7 @@ impl StudioApp {
     pub fn run_cv_auto_trace(&mut self) {
         let pal = self.palette();
         let Some((ref rect_rgba, dim)) = self.calib_rect_rgba else {
-            self.notify("Сначала выровняйте перспективу диска (Шаг 2)", pal.warning);
+            self.notify(tr("Сначала выровняйте перспективу диска (Шаг 2)"), pal.warning);
             return;
         };
         let pattern = self.calib_session.pattern;
@@ -1510,8 +1594,13 @@ impl StudioApp {
                         self.calib_show_predicted = false;
                     }
                 }
-                self.calib_status = res.note.clone();
-                self.notify(res.note, pal.success);
+                let note = if crate::i18n::language() == crate::i18n::Language::English {
+                    tr("Автоматическая разметка завершена").into()
+                } else {
+                    res.note
+                };
+                self.calib_status = note.clone();
+                self.notify(note, pal.success);
             }
             Err(e) => self.notify(e.to_string(), pal.danger),
         }
@@ -1544,8 +1633,7 @@ impl StudioApp {
         self.calib_show_predicted = false;
         self.calib_target_dirty = true;
         self.notify(
-            format!(
-                "Параметры R_in={:.4}, R_out={:.4} мм (и шаг c1..c3) применены для следующей мишени",
+            crate::tf!("Параметры R_in={:.4}, R_out={:.4} мм (и шаг c1..c3) применены для следующей мишени","Parameters R_in={:.4}, R_out={:.4} mm and pitch c1..c3 applied to the next target",
                 self.calib_gen_params.inner_radius_mm, self.calib_gen_params.outer_radius_mm
             ),
             pal.success,
@@ -1575,7 +1663,7 @@ impl StudioApp {
             CalibrationPattern::Coarse => {
                 if self.calib_session.band_edges.len() < 4 {
                     self.notify(
-                        "Отметьте минимум 4 края B1..B6 (обязательно оба края полос B1 и B3)",
+                        tr("Отметьте минимум 4 края B1..B6 (обязательно оба края полос B1 и B3)"),
                         pal.warning,
                     );
                     return;
@@ -1618,8 +1706,7 @@ impl StudioApp {
                             self.calib_session.coarse_rms_mm = Some(sweep.rms_error_mm);
                             self.calib_session.rms_mm = sweep.rms_error_mm;
                             self.calib_last_fit = None;
-                            self.calib_status = format!(
-                                "Coarse + AngleSweep: R_in={:.4} мм, R_out={:.4} мм (секторов: {}, разброс {:.3} мм, дрейф [{:.2}°, {:.2}°, {:.2}°])",
+                            self.calib_status = crate::tf!("Coarse + AngleSweep: R_in={:.4} мм, R_out={:.4} мм (секторов: {}, разброс {:.3} мм, дрейф [{:.2}°, {:.2}°, {:.2}°])","Coarse + AngleSweep: R_in={:.4} mm, R_out={:.4} mm (sectors: {}, spread {:.3} mm, drift [{:.2}°, {:.2}°, {:.2}°])",
                                 sweep.inner_radius_mm,
                                 sweep.outer_radius_mm,
                                 sweep.sector_readings,
@@ -1628,18 +1715,17 @@ impl StudioApp {
                                 sweep.degrees_per_turn_offset[1],
                                 sweep.degrees_per_turn_offset[2],
                             );
-                            self.notify("Coarse + AngleSweep радиусы точно вычислены", pal.success);
+                            self.notify(tr("Coarse + AngleSweep радиусы точно вычислены"), pal.success);
                         } else {
                             self.calib_params.inner_radius_mm = res.inner_radius_mm;
                             self.calib_params.outer_radius_mm = res.outer_radius_mm;
                             self.calib_session.coarse_rms_mm = Some(res.rms_error_mm);
                             self.calib_session.rms_mm = res.rms_error_mm;
                             self.calib_last_fit = None;
-                            self.calib_status = format!(
-                                "Coarse по краям B1..B6: R_in={:.4} мм, R_out={:.4} мм (RMS={:.4} мм)",
+                            self.calib_status = crate::tf!("Coarse по краям B1..B6: R_in={:.4} мм, R_out={:.4} мм (RMS={:.4} мм)","Coarse from B1..B6 edges: R_in={:.4} mm, R_out={:.4} mm (RMS={:.4} mm)",
                                 res.inner_radius_mm, res.outer_radius_mm, res.rms_error_mm
                             );
-                            self.notify("Coarse-радиусы по краям вычислены", pal.success);
+                            self.notify(tr("Coarse-радиусы по краям вычислены"), pal.success);
                         }
                     }
                     Err(e) => self.notify(e.to_string(), pal.danger),
@@ -1654,13 +1740,13 @@ impl StudioApp {
                     .cloned()
                     .collect();
                 if segs.is_empty() {
-                    self.notify("Постройте хотя бы одну кривую (мин. 3 точки на фрагмент)", pal.warning);
+                    self.notify(tr("Постройте хотя бы одну кривую (мин. 3 точки на фрагмент)"), pal.warning);
                     return;
                 }
                 // C# CalibrationBoundaryFitter parity: the small winding search box requires Coarse.
                 if self.calib_session.coarse_rms_mm.is_none() {
                     self.notify(
-                        "Для Boundary сначала выполните Coarse — поиск витков ограничен окном ±0.01 мм",
+                        tr("Для Boundary сначала выполните Coarse — поиск витков ограничен окном ±0.01 мм"),
                         pal.warning,
                     );
                     return;
@@ -1692,24 +1778,23 @@ impl StudioApp {
                         let warn_suffix = if fit.warnings.is_empty() {
                             String::new()
                         } else {
-                            format!(" | Предупреждение: {}", fit.warnings.join("; "))
+                            crate::tf!(" | Предупреждение: {}"," | Warning: {}", fit.warnings.join("; "))
                         };
-                        self.calib_status = format!(
-                            "Boundary: R_in={:.5}, R_out={:.5} мм, угол={:.2}°, RMS={:.4} мм{}{}",
+                        self.calib_status = crate::tf!("Boundary: R_in={:.5}, R_out={:.5} мм, угол={:.2}°, RMS={:.4} мм{}{}","Boundary: R_in={:.5}, R_out={:.5} mm, angle={:.2}°, RMS={:.4} mm{}{}",
                             fit.updated_params.inner_radius_mm,
                             fit.updated_params.outer_radius_mm,
                             fit.rotation_rad.to_degrees(),
                             fit.rms_error_mm,
-                            if fit.succeeded { "" } else { " [НЕ ПРИМЕНЕНО]" },
+                            if fit.succeeded { "" } else { tr(" [НЕ ПРИМЕНЕНО]") },
                             warn_suffix,
                         );
                         let succeeded = fit.succeeded;
                         self.calib_last_fit = Some(fit);
                         if succeeded {
-                            self.notify("Волновая граница откалибрована", pal.success);
+                            self.notify(tr("Волновая граница откалибрована"), pal.success);
                         } else {
                             self.notify(
-                                "Boundary: витки не подтверждены — результат НЕ применён. Проверьте предупреждения в статусе.",
+                                tr("Boundary: витки не подтверждены — результат НЕ применён. Проверьте предупреждения в статусе."),
                                 pal.warning,
                             );
                         }
@@ -1725,7 +1810,7 @@ impl StudioApp {
                     .cloned()
                     .collect();
                 if valid_segs.is_empty() && self.calib_session.fine_ring_radii_mm.len() < 4 {
-                    self.notify("Отметьте минимум одну кривую (>= 2 точек) или выполните Авто-разметку", pal.warning);
+                    self.notify(tr("Отметьте минимум одну кривую (>= 2 точек) или выполните Авто-разметку"), pal.warning);
                     return;
                 }
                 let prior = self.calib_params.clone();
@@ -1767,16 +1852,15 @@ impl StudioApp {
                         let warn_suffix = if fit.warnings.is_empty() {
                             String::new()
                         } else {
-                            format!(" | Предупреждение: {}", fit.warnings.join("; "))
+                            crate::tf!(" | Предупреждение: {}"," | Warning: {}", fit.warnings.join("; "))
                         };
-                        self.calib_status = format!(
-                            "Fine: R_in={:.5}, c1={:.6}, c2={:.6}, c3={:.6}, RMS={:.4} мм{}{}",
+                        self.calib_status = crate::tf!("Fine: R_in={:.5}, c1={:.6}, c2={:.6}, c3={:.6}, RMS={:.4} мм{}{}","Fine: R_in={:.5}, c1={:.6}, c2={:.6}, c3={:.6}, RMS={:.4} mm{}{}",
                             fit.updated_params.inner_radius_mm,
                             fit.updated_params.pitch_linear,
                             fit.updated_params.pitch_quadratic,
                             fit.updated_params.pitch_cubic,
                             fit.rms_error_mm,
-                            if fit.succeeded { "" } else { " [НЕ ПРИМЕНЕНО]" },
+                            if fit.succeeded { "" } else { tr(" [НЕ ПРИМЕНЕНО]") },
                             warn_suffix,
                         );
                         let has_warnings = !fit.warnings.is_empty();
@@ -1784,19 +1868,30 @@ impl StudioApp {
                         self.calib_last_fit = Some(fit);
                         if !succeeded {
                             self.notify(
-                                "Fine: витки не подтверждены — результат НЕ применён. Проверьте предупреждения в статусе.",
+                                tr("Fine: витки не подтверждены — результат НЕ применён. Проверьте предупреждения в статусе."),
                                 pal.warning,
                             );
                         } else if has_warnings {
-                            self.notify("Точный расчёт выполнен (есть предупреждения — проверьте статус)", pal.warning);
+                            self.notify(tr("Точный расчёт выполнен (есть предупреждения — проверьте статус)"), pal.warning);
                         } else {
-                            self.notify("Точный шаг c1..c3 откалиброван", pal.success);
+                            self.notify(tr("Точный шаг c1..c3 откалиброван"), pal.success);
                         }
                     }
                     Err(e) => self.notify(e.to_string(), pal.danger),
                 }
             }
         }
+        let stage_succeeded = match self.calib_session.pattern {
+            CalibrationPattern::Coarse => self.calib_session.coarse_rms_mm.is_some(),
+            CalibrationPattern::Boundary => self.calib_session.boundary_rms_mm.is_some(),
+            CalibrationPattern::Fine => self.calib_session.fine_rms_mm.is_some(),
+        };
+        if stage_succeeded {
+            self.calib_session.accept_parameters(self.calib_params.clone());
+        }
+        let _ = self
+            .calib_session
+            .save(&CalibrationSession::autosave_path());
     }
 
     pub fn load_calibration_session_file(&mut self, ctx: &egui::Context, path: &Path) {
@@ -1804,9 +1899,14 @@ impl StudioApp {
         match CalibrationSession::load(path) {
             Ok(sess) => {
                 let photo = PathBuf::from(&sess.photo_path);
+                let restored_accepted = sess.accepted_parameters().is_some();
                 self.calib_session = sess;
                 self.calib_gen_params = self.calib_session.parameters.clone();
-                self.calib_params = self.calib_session.parameters.clone();
+                self.calib_params = self
+                    .calib_session
+                    .accepted_parameters()
+                    .cloned()
+                    .unwrap_or_else(|| self.calib_gen_params.clone());
                 self.calib_nominal_fine_rings = fine_ring_radii_mm(&self.calib_gen_params);
                 self.calib_target_dirty = true;
                 self.calib_snap_ray = self.calib_session.pattern == CalibrationPattern::Coarse;
@@ -1851,7 +1951,14 @@ impl StudioApp {
                 self.calib_show_photo_circles = false;
                 self.calib_show_predicted = false;
                 self.has_active_calibration = true;
-                self.notify("Сессия калибровки загружена", pal.success);
+                self.notify(
+                    if restored_accepted {
+                        tr("Сессия и рассчитанные параметры калибровки загружены")
+                    } else {
+                        tr("Сессия калибровки загружена")
+                    },
+                    pal.success,
+                );
             }
             Err(e) => self.notify(e.to_string(), pal.danger),
         }
@@ -1860,8 +1967,9 @@ impl StudioApp {
     pub fn save_calibration_session_file(&mut self, path: &Path) {
         let pal = self.palette();
         self.sync_curve_segments_to_session();
+        self.calib_session.parameters = self.calib_gen_params.clone();
         match self.calib_session.save(path) {
-            Ok(()) => self.notify("Сессия калибровки сохранена", pal.success),
+            Ok(()) => self.notify(tr("Сессия калибровки сохранена"), pal.success),
             Err(e) => self.notify(e.to_string(), pal.danger),
         }
     }
@@ -1869,7 +1977,7 @@ impl StudioApp {
     pub fn save_calibration_as_preset(&mut self) -> Option<String> {
         let pal = self.palette();
         let base_name = if self.new_preset_name.trim().is_empty() {
-            timestamped_name(&format!("Пресет {}", self.calib_params.family.label()))
+            timestamped_name(&crate::tf!("Пресет {}","Preset {}", self.calib_params.family.label()))
         } else {
             self.new_preset_name.trim().to_string()
         };
@@ -1880,8 +1988,7 @@ impl StudioApp {
         self.new_preset_name = name.clone();
         let id = self.preset_store.unique_id_for_name(&name);
         let desc = if self.new_preset_desc.trim().is_empty() {
-            format!(
-                "R={:.3}..{:.3} мм | c1={:.6}, c2={:.6}, c3={:.6} | {:.1}x",
+            crate::tf!("R={:.3}..{:.3} мм | c1={:.6}, c2={:.6}, c3={:.6} | {:.1}x","R={:.3}..{:.3} mm | c1={:.6}, c2={:.6}, c3={:.6} | {:.1}x",
                 self.calib_params.inner_radius_mm,
                 self.calib_params.outer_radius_mm,
                 self.calib_params.pitch_linear,
@@ -1927,7 +2034,7 @@ impl StudioApp {
                 self.last_saved_preset_id = Some(id.clone());
                 self.launcher_family = self.calib_params.family;
                 self.launcher_preset_id = id.clone();
-                self.notify(format!("Пресет «{}» сохранён", name), pal.success);
+                self.notify(crate::tf!("Пресет «{}» сохранён","Preset “{}” saved", name), pal.success);
                 Some(id)
             }
             Err(e) => {
@@ -1944,14 +2051,14 @@ impl StudioApp {
     pub fn start_generation(&mut self, out_path: PathBuf, is_calibration: bool) {
         let pal = self.palette();
         if self.active_job.is_some() {
-            self.notify("Дождитесь завершения текущей задачи", pal.warning);
+            self.notify(tr("Дождитесь завершения текущей задачи"), pal.warning);
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
         self.active_job = Some(ActiveJob::Generating);
         self.gen_percent = 0.0;
-        self.gen_status = "Запуск генерации...".into();
+        self.gen_status = tr("Запуск генерации...").into();
         logging::log_info("gen", &format!("Start generation -> {}", out_path.display()));
 
         let mut params = if is_calibration {
@@ -2031,8 +2138,7 @@ impl StudioApp {
                     last_sent = Instant::now();
                     let _ = tx.send(WorkerEvent::GenProgress {
                         percent: p.percent as f32,
-                        status: format!(
-                            "{} ({}/{} сект., {:.1} МБ/с)",
+                        status: crate::tf!("{} ({}/{} сект., {:.1} МБ/с)","{} ({}/{} sectors, {:.1} MB/s)",
                             p.stage, p.current_sectors, p.total_sectors, p.speed_mb_s
                         ),
                     });
@@ -2049,8 +2155,7 @@ impl StudioApp {
                     &mut progress_cb,
                 )
                 .map(|sc| {
-                    format!(
-                        "Калибровочный DVD готов: {} ({} сект.)",
+                    crate::tf!("Калибровочный DVD готов: {} ({} сект.)","Calibration DVD ready: {} ({} sectors)",
                         out_path.display(),
                         sc.fill_sectors
                     )
@@ -2065,8 +2170,7 @@ impl StudioApp {
                     &mut progress_cb,
                 )
                 .map(|sc| {
-                    format!(
-                        "DVD ISO готов: {} (LBA {}..{})",
+                    crate::tf!("DVD ISO готов: {} (LBA {}..{})","DVD ISO ready: {} (LBA {}..{})",
                         out_path.display(),
                         sc.start_lba,
                         sc.start_lba + sc.fill_sectors
@@ -2088,7 +2192,7 @@ impl StudioApp {
                         &cancel,
                         &mut progress_cb,
                     )
-                    .map(|_| format!("Калибровочный CD готов: {}", out_path.display()))
+                    .map(|_| crate::tf!("Калибровочный CD готов: {}","Calibration CD ready: {}", out_path.display()))
                     .map_err(|e| e.to_string())
                 }
                 (DiscFamily::Cd, false) => {
@@ -2106,7 +2210,7 @@ impl StudioApp {
                         &cancel,
                         &mut progress_cb,
                     )
-                    .map(|_| format!("CD аудио-трек готов: {}", out_path.display()))
+                    .map(|_| crate::tf!("CD аудио-трек готов: {}","CD audio track ready: {}", out_path.display()))
                     .map_err(|e| e.to_string())
                 }
                 (DiscFamily::BluRay, true) => {
@@ -2139,7 +2243,7 @@ impl StudioApp {
                                 &cancel,
                                 &mut progress_cb,
                             )
-                            .map(|_| format!("Калибровочный BD ISO готов: {}", out_path.display()))
+                            .map(|_| crate::tf!("Калибровочный BD ISO готов: {}","Calibration BD ISO ready: {}", out_path.display()))
                             .map_err(|e| e.to_string())
                         }
                         Err(e) => Err(e.to_string()),
@@ -2153,7 +2257,7 @@ impl StudioApp {
                     &cancel,
                     &mut progress_cb,
                 )
-                .map(|_| format!("Blu-ray ISO готов: {}", out_path.display()))
+                .map(|_| crate::tf!("Blu-ray ISO готов: {}","Blu-ray ISO ready: {}", out_path.display()))
                 .map_err(|e| e.to_string()),
             };
 
@@ -2168,11 +2272,11 @@ impl StudioApp {
         }
         let path = PathBuf::from(self.readback_path.trim());
         if !path.exists() {
-            self.notify("Файл для проверки не найден", pal.warning);
+            self.notify(tr("Файл для проверки не найден"), pal.warning);
             return;
         }
         self.active_job = Some(ActiveJob::Readback);
-        self.readback_status = "Декодирование секторов...".into();
+        self.readback_status = tr("Декодирование секторов...").into();
         let params = self.project.parameters.clone();
         let deint = self.readback_deinterleave;
         let tx = self.tx.clone();
@@ -2218,7 +2322,7 @@ impl StudioApp {
         if let Some(d) = self.drives.get(self.selected_drive_idx).cloned() {
             match unmount_device(&d.device_path) {
                 Ok(()) => {
-                    self.notify("Диск отмонтирован", pal.success);
+                    self.notify(tr("Диск отмонтирован"), pal.success);
                     self.refresh_drives();
                 }
                 Err(e) => self.notify(e, pal.danger),
@@ -2280,7 +2384,7 @@ impl StudioApp {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = stop_drive_spindle(&dev).map(|()| {
-                format!("Шпиндель привода {} остановлен (CDROMSTOP).", dev.display())
+                crate::tf!("Шпиндель привода {} остановлен (CDROMSTOP).","Drive spindle {} stopped (CDROMSTOP).", dev.display())
             });
             let _ = tx.send(WorkerEvent::DriveStopped(res));
         });
@@ -2289,7 +2393,7 @@ impl StudioApp {
     pub fn start_physical_speed_probe(&mut self, family: DiscFamily) {
         let pal = self.palette();
         if self.active_job.is_some() {
-            self.notify("Дождитесь завершения текущей задачи", pal.warning);
+            self.notify(tr("Дождитесь завершения текущей задачи"), pal.warning);
             return;
         }
         let dev = self
@@ -2364,7 +2468,7 @@ impl StudioApp {
                         line: p.log_line.clone(),
                     });
                 })
-                .map(|_| "Запись на диск успешно завершена!".to_string())
+                .map(|_| tr("Запись на диск успешно завершена!").to_string())
                 .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::BurnDone(res));
         });
@@ -2400,9 +2504,9 @@ impl StudioApp {
             })
             .map(|()| {
                 if full {
-                    "Полное форматирование RW завершено".to_string()
+                    tr("Полное форматирование RW завершено").to_string()
                 } else {
-                    "Быстрое форматирование (de-icing) завершено".to_string()
+                    tr("Быстрое форматирование (de-icing) завершено").to_string()
                 }
             })
             .map_err(|e| e.to_string());
@@ -2414,7 +2518,7 @@ impl StudioApp {
         let pal = self.palette();
         if let Some(ref flag) = self.cancel_flag {
             flag.store(true, Ordering::SeqCst);
-            self.notify("Запрос отмены отправлен...", pal.warning);
+            self.notify(tr("Запрос отмены отправлен..."), pal.warning);
         }
     }
 
@@ -2433,11 +2537,11 @@ impl StudioApp {
                         Ok(msg) => {
                             self.gen_percent = 100.0;
                             self.gen_status = msg.clone();
-                            send_desktop_notification("Образ диска готов", &msg);
+                            send_desktop_notification(tr("Образ диска готов"), &msg);
                             self.notify(msg, pal.success);
                         }
                         Err(err) => {
-                            self.gen_status = format!("Ошибка: {}", err);
+                            self.gen_status = crate::tf!("Ошибка: {}","Error: {}", err);
                             logging::log_error("gen", &err);
                             self.notify(err, pal.danger);
                         }
@@ -2474,21 +2578,21 @@ impl StudioApp {
                         Ok(msg) => {
                             self.burn_percent = 100;
                             self.burn_logs.push(msg.clone());
-                            send_desktop_notification("Оптический привод", &msg);
+                            send_desktop_notification(tr("Оптический привод"), &msg);
                             self.notify(msg, pal.success);
                             self.refresh_drives();
                         }
                         Err(err) => {
                             if is_cancelled_err(&err) {
-                                self.burn_logs.push("ОПЕРАЦИЯ ПРЕРВАНА: привод остановлен.".into());
-                                self.notify("Операция прервана — привод остановлен", pal.warning);
+                                self.burn_logs.push(tr("ОПЕРАЦИЯ ПРЕРВАНА: привод остановлен.").into());
+                                self.notify(tr("Операция прервана — привод остановлен"), pal.warning);
                                 self.refresh_drives();
                             } else {
-                                self.burn_logs.push(format!("ОШИБКА: {}", err));
+                                self.burn_logs.push(crate::tf!("ОШИБКА: {}","ERROR: {}", err));
                                 logging::log_error("burn", &err);
-                                send_desktop_notification("Ошибка записи диска", &err);
+                                send_desktop_notification(tr("Ошибка записи диска"), &err);
                                 self.burn_error_dialog = Some(err);
-                                self.notify("Ошибка оптической операции", pal.danger);
+                                self.notify(tr("Ошибка оптической операции"), pal.danger);
                             }
                         }
                     }
@@ -2499,22 +2603,31 @@ impl StudioApp {
                     match res {
                         Ok(entries) => {
                             self.burn_percent = 100;
-                            let best_summary = entries
-                                .iter()
-                                .find(|e| e.recommended)
-                                .and_then(|e| e.measured_speed_x.map(|s| format!("Лучший: {} ({:.2}x)", e.label, s)))
-                                .unwrap_or_else(|| "Физический тест скорости завершён".into());
+                            let best = entries.iter().find(|entry| entry.recommended).cloned();
                             self.bench_results = entries;
+                            let best_summary = if let Some(entry) = best {
+                                self.apply_burn_benchmark_entry(&entry);
+                                entry
+                                    .measured_speed_x
+                                    .map(|speed| {
+                                        crate::tf!("Скорость {:.2}x выбрана автоматически; настройки применены","Speed {:.2}x selected automatically; settings applied",
+                                            speed
+                                        )
+                                    })
+                                    .unwrap_or_else(|| tr("Рекомендованные настройки записи применены").into())
+                            } else {
+                                tr("Тест завершён, но подходящую конфигурацию выбрать не удалось").into()
+                            };
                             self.notify(best_summary, pal.success);
                             self.refresh_drives();
                         }
                         Err(err) => {
                             if is_cancelled_err(&err) {
-                                self.burn_logs.push("Тест скорости прерван — привод остановлен.".into());
-                                self.notify("Тест скорости прерван — привод остановлен", pal.warning);
+                                self.burn_logs.push(tr("Тест скорости прерван — привод остановлен.").into());
+                                self.notify(tr("Тест скорости прерван — привод остановлен"), pal.warning);
                                 self.refresh_drives();
                             } else {
-                                self.burn_logs.push(format!("ОШИБКА ТЕСТА СКОРОСТИ: {}", err));
+                                self.burn_logs.push(crate::tf!("ОШИБКА ТЕСТА СКОРОСТИ: {}","SPEED TEST ERROR: {}", err));
                                 self.notify(err, pal.danger);
                             }
                         }
@@ -2523,7 +2636,7 @@ impl StudioApp {
                 WorkerEvent::DriveStopped(res) => match res {
                     Ok(msg) => {
                         self.burn_logs.push(msg);
-                        self.notify("Шпиндель привода остановлен", pal.success);
+                        self.notify(tr("Шпиндель привода остановлен"), pal.success);
                     }
                     Err(e) => self.notify(e, pal.warning),
                 },
@@ -2538,10 +2651,10 @@ impl StudioApp {
                                 TextureOptions::LINEAR,
                             ));
                             self.readback_status = format!("Readback {}×{}", dim, dim);
-                            self.notify("Readback симуляция готова", pal.success);
+                            self.notify(tr("Readback симуляция готова"), pal.success);
                         }
                         Err(err) => {
-                            self.readback_status = format!("Ошибка: {}", err);
+                            self.readback_status = crate::tf!("Ошибка: {}","Error: {}", err);
                             self.notify(err, pal.danger);
                         }
                     }
@@ -2706,6 +2819,12 @@ impl StudioApp {
     }
 
     pub fn ui_frame(&mut self, ctx: &egui::Context) {
+        set_language(self.settings.language);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(crate::tf!(
+            "DiscImageStudio Rust {} — LabelFlash / DiscT@2 & Калибровка",
+            "DiscImageStudio Rust {} — LabelFlash / DiscT@2 & Calibration",
+            env!("CARGO_PKG_VERSION")
+        )));
         if !ctx.input(|i| i.pointer.any_down()) {
             self.in_continuous_edit = false;
         }
@@ -2747,8 +2866,8 @@ impl StudioApp {
 
                     let in_launcher = matches!(app.mode, WorkspaceMode::Launcher);
                     if ui
-                        .selectable_label(in_launcher, "Главная")
-                        .on_hover_text("Стартовый экран: создать проект, калибровку или выбрать недавний")
+                        .selectable_label(in_launcher, tr("Главная"))
+                        .on_hover_text(tr("Стартовый экран: создать проект, калибровку или выбрать недавний"))
                         .clicked()
                     {
                         app.mode = WorkspaceMode::Launcher;
@@ -2756,17 +2875,17 @@ impl StudioApp {
 
                     if app.has_active_project {
                         let in_proj = matches!(app.mode, WorkspaceMode::Project(_));
-                        let proj_label = format!("Проект: {}", app.project.name);
+                        let proj_label = crate::tf!("Проект: {}","Project: {}", app.project.name);
                         if ui
                             .selectable_label(in_proj, proj_label)
-                            .on_hover_text("Вернуться в открытый проект")
+                            .on_hover_text(tr("Вернуться в открытый проект"))
                             .clicked()
                         {
                             app.mode = WorkspaceMode::Project(ProjectStage::Design);
                         }
                         if ui
                             .small_button("×")
-                            .on_hover_text("Закрыть вкладку проекта")
+                            .on_hover_text(tr("Закрыть вкладку проекта"))
                             .clicked()
                         {
                             app.has_active_project = false;
@@ -2779,15 +2898,15 @@ impl StudioApp {
                     if app.has_active_calibration {
                         let in_cal = matches!(app.mode, WorkspaceMode::CalibrationWizard(_));
                         if ui
-                            .selectable_label(in_cal, "Калибровка")
-                            .on_hover_text("Вернуться в мастер калибровки")
+                            .selectable_label(in_cal, tr("Калибровка"))
+                            .on_hover_text(tr("Вернуться в мастер калибровки"))
                             .clicked()
                         {
                             app.mode = WorkspaceMode::CalibrationWizard(CalibStage::PhotoRectify);
                         }
                         if ui
                             .small_button("×")
-                            .on_hover_text("Закрыть вкладку калибровки")
+                            .on_hover_text(tr("Закрыть вкладку калибровки"))
                             .clicked()
                         {
                             app.has_active_calibration = false;
@@ -2818,21 +2937,21 @@ impl StudioApp {
                     }
 
                     let draw_right = |ui: &mut egui::Ui, app: &mut StudioApp| {
-                        if icon_button(ui, AppIcon::Settings, "Настройки")
-                            .on_hover_text("Темы оформления, параметры холста, авто-выброс и журнал логов")
+                        if icon_button(ui, AppIcon::Settings, tr("Настройки"))
+                            .on_hover_text(tr("Темы оформления, параметры холста, авто-выброс и журнал логов"))
                             .clicked()
                         {
                             app.show_settings_modal = !app.show_settings_modal;
                         }
-                        if icon_button(ui, AppIcon::Presets, "Пресеты")
-                            .on_hover_text("Просмотр всех пресетов и их параметров")
+                        if icon_button(ui, AppIcon::Presets, tr("Пресеты"))
+                            .on_hover_text(tr("Просмотр всех пресетов и их параметров"))
                             .clicked()
                         {
                             app.show_presets_modal = !app.show_presets_modal;
                         }
                         if matches!(app.mode, WorkspaceMode::Project(_)) {
                             if icon_button(ui, AppIcon::Save, "")
-                                .on_hover_text("Сохранить проект (.discproj.json)")
+                                .on_hover_text(tr("Сохранить проект (.discproj.json)"))
                                 .clicked()
                             {
                                 if let Some(p) = app.project_path.clone() {
@@ -2844,7 +2963,7 @@ impl StudioApp {
                                 }
                             }
                             if icon_button(ui, AppIcon::FolderOpen, "")
-                                .on_hover_text("Открыть проект (.discproj.json)")
+                                .on_hover_text(tr("Открыть проект (.discproj.json)"))
                                 .clicked()
                             {
                                 if let Some(p) = crate::dialogs::pick_project_open() {
@@ -2855,16 +2974,16 @@ impl StudioApp {
 
                         if let Some(ref job) = app.active_job {
                             let label = match job {
-                                ActiveJob::Generating => format!("Генерация {:.0}%", app.gen_percent),
-                                ActiveJob::Burning => format!("Запись {}%", app.burn_percent),
-                                ActiveJob::Formatting => format!("Формат RW {}%", app.burn_percent),
-                                ActiveJob::SpeedProbe => format!("Тест скорости {}%", app.burn_percent),
+                                ActiveJob::Generating => crate::tf!("Генерация {:.0}%","Generating {:.0}%", app.gen_percent),
+                                ActiveJob::Burning => crate::tf!("Запись {}%","Writing {}%", app.burn_percent),
+                                ActiveJob::Formatting => crate::tf!("Формат RW {}%","RW format {}%", app.burn_percent),
+                                ActiveJob::SpeedProbe => crate::tf!("Тест скорости {}%","Speed test {}%", app.burn_percent),
                                 ActiveJob::Readback => "Readback...".into(),
-                                ActiveJob::ProbingDrive => "Опрос привода...".into(),
+                                ActiveJob::ProbingDrive => tr("Опрос привода...").into(),
                             };
                             if app.cancel_flag.is_some()
                                 && icon_button(ui, AppIcon::Close, "")
-                                    .on_hover_text("Отменить текущую операцию")
+                                    .on_hover_text(tr("Отменить текущую операцию"))
                                     .clicked()
                             {
                                 app.cancel_active_job();
@@ -2894,38 +3013,59 @@ impl StudioApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let info_text = match self.mode {
-                        WorkspaceMode::Launcher => format!(
-                            "Тема: {} • Пресетов: {}",
+                        WorkspaceMode::Launcher => crate::tf!("Тема: {} • Пресетов: {}","Theme: {} • Presets: {}",
                             self.settings.theme.label_ru(),
                             self.preset_store.all().len()
                         ),
-                        WorkspaceMode::Project(_) => format!(
-                            "{} ({}) • Пресет: {} • R={:.3}..{:.3} мм",
+                        WorkspaceMode::Project(_) if self.settings.show_advanced => crate::tf!("{} ({}) • Пресет: {} • R={:.3}..{:.3} мм","{} ({}) • Preset: {} • R={:.3}..{:.3} mm",
                             self.project.name,
                             self.project.parameters.family.label(),
                             self.active_preset_name(),
                             self.project.parameters.inner_radius_mm,
                             self.project.parameters.outer_radius_mm,
                         ),
-                        WorkspaceMode::CalibrationWizard(_) => format!(
-                            "Калибровка: {} • R={:.4}..{:.4} мм • c1={:.6}",
+                        WorkspaceMode::Project(_) => crate::tf!("{} ({}) • Пресет: {}","{} ({}) • Preset: {}",
+                            self.project.name,
+                            self.project.parameters.family.label(),
+                            self.active_preset_name(),
+                        ),
+                        WorkspaceMode::CalibrationWizard(_) if self.settings.show_advanced => crate::tf!("Калибровка: {} • R={:.4}..{:.4} мм • c1={:.6}","Calibration: {} • R={:.4}..{:.4} mm • c1={:.6}",
                             self.calib_params.family.label(),
                             self.calib_params.inner_radius_mm,
                             self.calib_params.outer_radius_mm,
                             self.calib_params.pitch_linear,
                         ),
-                    };
-                    ui.label(egui::RichText::new(info_text).size(11.5).color(pal.text_muted));
-
-                    if let Some((msg, col, ts)) = &self.toast {
-                        if ts.elapsed() < Duration::from_secs(6) {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(egui::RichText::new(msg).size(11.5).strong().color(*col));
-                                },
-                            );
+                        WorkspaceMode::CalibrationWizard(_) => {
+                            crate::tf!("Калибровка: {}","Calibration: {}", self.calib_params.family.label())
                         }
+                    };
+                    let active_toast = self
+                        .toast
+                        .as_ref()
+                        .filter(|(_, _, ts)| ts.elapsed() < Duration::from_secs(6))
+                        .map(|(msg, col, _)| (msg.clone(), *col));
+                    let total_width = ui.available_width();
+                    let toast_width = active_toast
+                        .as_ref()
+                        .map(|_| (total_width * 0.45).clamp(180.0, 480.0))
+                        .unwrap_or(0.0);
+                    let info_width = (total_width - toast_width - 12.0).max(100.0);
+                    ui.add_sized(
+                        [info_width, 20.0],
+                        egui::Label::new(
+                            egui::RichText::new(&info_text).size(11.5).color(pal.text_muted),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&info_text);
+
+                    if let Some((msg, col)) = active_toast {
+                        ui.add_sized(
+                            [toast_width, 20.0],
+                            egui::Label::new(egui::RichText::new(&msg).size(11.5).strong().color(col))
+                                .truncate(),
+                        )
+                        .on_hover_text(&msg);
                     }
                 });
             });
@@ -2957,7 +3097,7 @@ impl StudioApp {
         }
 
         if let Some(err_text) = self.burn_error_dialog.clone() {
-            egui::Window::new("Ошибка оптического привода")
+            egui::Window::new(tr("Ошибка оптического привода"))
                 .collapsible(false)
                 .resizable(true)
                 .default_width(540.0)
@@ -2967,21 +3107,21 @@ impl StudioApp {
                     });
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        if icon_button(ui, AppIcon::Copy, "Скопировать отчёт")
-                            .on_hover_text("Скопировать ошибку и последние строки лога в буфер обмена")
+                        if icon_button(ui, AppIcon::Copy, tr("Скопировать отчёт"))
+                            .on_hover_text(tr("Скопировать ошибку и последние строки лога в буфер обмена"))
                             .clicked()
                         {
                             let tail = logging::read_recent_logs(40).join("\n");
                             ctx.copy_text(format!("{}\n\n--- LOG ---\n{}", err_text, tail));
-                            self.notify("Отчёт об ошибке скопирован", pal.success);
+                            self.notify(tr("Отчёт об ошибке скопирован"), pal.success);
                         }
-                        if icon_button(ui, AppIcon::Terminal, "Журнал логов")
-                            .on_hover_text("Открыть системный журнал приложения")
+                        if icon_button(ui, AppIcon::Terminal, tr("Журнал логов"))
+                            .on_hover_text(tr("Открыть системный журнал приложения"))
                             .clicked()
                         {
                             self.show_logs_modal = true;
                         }
-                        if ui.button("Закрыть").clicked() {
+                        if ui.button(tr("Закрыть")).clicked() {
                             self.burn_error_dialog = None;
                         }
                     });
@@ -3034,7 +3174,7 @@ mod tests {
         app.show_new_calib_modal = false;
 
         // 2. Start Project -> switch back to Launcher -> return cleanly via active session tab
-        app.start_project_with_preset("dvd-5-120mm", "Тест 2026-11-27");
+        app.start_project_with_preset("dvd-5-120mm", tr("Тест 2026-11-27"));
         assert!(app.has_active_project);
         app.mode = WorkspaceMode::Launcher;
         let _ = run_frame(&ctx, &mut app, 1240.0, 780.0);
@@ -3102,6 +3242,24 @@ mod tests {
             let _ = run_frame(&ctx, &mut app, 1200.0, 780.0);
             let _ = run_frame(&ctx, &mut app, 640.0, 620.0);
         }
+        app.mode = WorkspaceMode::CalibrationWizard(CalibStage::SavePreset);
+        let _ = run_frame(&ctx, &mut app, 1200.0, 780.0);
+
+        app.settings.show_advanced = true;
+        app.mode = WorkspaceMode::Project(ProjectStage::Generate);
+        let _ = run_frame(&ctx, &mut app, 1100.0, 760.0);
+        app.mode = WorkspaceMode::Project(ProjectStage::Burn);
+        let _ = run_frame(&ctx, &mut app, 1100.0, 760.0);
+        app.show_settings_modal = true;
+        app.show_presets_modal = true;
+        let _ = run_frame(&ctx, &mut app, 1240.0, 780.0);
+        app.show_settings_modal = false;
+        app.show_presets_modal = false;
+        app.mode = WorkspaceMode::CalibrationWizard(CalibStage::SetupAndTarget);
+        let _ = run_frame(&ctx, &mut app, 1200.0, 780.0);
+        app.calib_session.pattern = CalibrationPattern::Fine;
+        app.mode = WorkspaceMode::CalibrationWizard(CalibStage::PatternTrace);
+        let _ = run_frame(&ctx, &mut app, 1200.0, 780.0);
         app.mode = WorkspaceMode::CalibrationWizard(CalibStage::SavePreset);
         let _ = run_frame(&ctx, &mut app, 1200.0, 780.0);
 
@@ -3361,11 +3519,17 @@ mod tests {
         app.calib_gen_params.usable_sectors = 2_297_888;
         app.calib_gen_params.dvd_read_compatibility =
             disc_core::DvdReadCompatibilityMode::WriteSafeStrong;
-        app.calib_session.parameters = app.calib_gen_params.clone();
+        app.calib_params = app.calib_gen_params.clone();
+        app.calib_params.inner_radius_mm = 23.875;
+        app.calib_params.outer_radius_mm = 57.925;
+        app.calib_params.pitch_linear = 0.000012;
+        app.calib_session.fine_rms_mm = Some(0.012);
+        app.calib_session.accept_parameters(app.calib_params.clone());
         app.save_calibration_session_file(&sess_path);
 
         // Mutate state then reload session
         app.calib_gen_params = disc_core::DiscParameters::default_cd();
+        app.calib_params = disc_core::DiscParameters::default_cd();
         app.calib_session = disc_core::solver::CalibrationSession::default();
         app.load_calibration_session_file(&ctx, &sess_path);
         assert_eq!(app.calib_session.pattern, CalibrationPattern::Fine);
@@ -3379,6 +3543,22 @@ mod tests {
             app.calib_session.fine_ring_radii_mm,
             vec![25.5, 29.5, 33.5, 37.5]
         );
+        assert_eq!(app.calib_params.inner_radius_mm, 23.875);
+        assert_eq!(app.calib_params.outer_radius_mm, 57.925);
+        assert_eq!(app.calib_params.pitch_linear, 0.000012);
+        assert_ne!(app.calib_params, app.calib_gen_params);
+
+        let mut legacy_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sess_path).unwrap()).unwrap();
+        let object = legacy_json.as_object_mut().unwrap();
+        object.remove("calibrated_pattern");
+        object.remove("calibrated_parameters");
+        let legacy_path = dir.join("legacy.calib.json");
+        std::fs::write(&legacy_path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+        app.calib_params = disc_core::DiscParameters::default_cd();
+        app.load_calibration_session_file(&ctx, &legacy_path);
+        assert!(app.calib_session.accepted_parameters().is_none());
+        assert_eq!(app.calib_params, app.calib_gen_params);
         let _ = std::fs::remove_dir_all(&dir);
 
         // apply_calib_params_to_target propagates Boundary/Fine radii, c1..c3 and sectors to calib_gen_params
@@ -3439,6 +3619,63 @@ mod tests {
     }
 
     #[test]
+    fn test_burn_recommendation_application_and_rw_guard() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx, false);
+        let entry = BackendBenchmarkEntry {
+            label: "test".into(),
+            tool: BurnTool::Cdrskin,
+            speed_policy: SpeedPolicy::Custom(2.4),
+            fifo_mb: 64,
+            command_preview: String::new(),
+            status: String::new(),
+            measured_speed_x: Some(2.4),
+            recommended: true,
+        };
+        app.apply_burn_benchmark_entry(&entry);
+        assert_eq!(app.burn_tool, BurnTool::Cdrskin);
+        assert_eq!(app.burn_speed_policy, SpeedPolicy::Custom(2.4));
+        assert_eq!(app.burn_fifo_mb, 64);
+        assert_eq!(app.burn_custom_speed, 2.4);
+
+        app.speed_analysis = Some(SpeedAnalysisReport {
+            median_speed_x: 0.7,
+            max_speed_x: 0.7,
+            mean_ubu_pct: None,
+            throttled: true,
+            diagnosis: "test".into(),
+            recommended_tool: BurnTool::Xorriso,
+            recommended_policy: SpeedPolicy::DriveNativeNoFlag,
+        });
+        assert!(app.apply_speed_analysis_recommendation());
+        assert_eq!(app.burn_tool, BurnTool::Xorriso);
+        assert_eq!(app.burn_speed_policy, SpeedPolicy::DriveNativeNoFlag);
+
+        let dir = std::env::temp_dir().join(format!("dis_burn_auto_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let preset_path = dir.join("user_presets.json");
+        app.preset_store = PresetStore::load_from_path(preset_path.clone());
+        app.project.preset_id = "dvd-5-120mm".into();
+        assert!(app.auto_select_burn_configuration(DiscFamily::Dvd));
+        let saved = PresetStore::load_from_path(preset_path);
+        let preset = saved.by_id("dvd-5-120mm").unwrap();
+        assert_eq!(preset.preferred_burn_tool.as_deref(), Some("xorriso"));
+        assert_eq!(preset.pass_speed_flag, Some(false));
+        assert_eq!(preset.burn_fifo_mb, Some(64));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        app.media_info = Some(MediaInfo {
+            present: true,
+            is_rewritable: true,
+            bg_format_status: Some("suspended".into()),
+            ..Default::default()
+        });
+        assert!(!app.auto_select_burn_configuration(DiscFamily::Dvd));
+        assert_eq!(app.burn_tool, BurnTool::Xorriso);
+        assert_eq!(app.burn_speed_policy, SpeedPolicy::DriveNativeNoFlag);
+    }
+
+    #[test]
     fn test_project_and_preset_names_get_unique_suffixes() {
         assert_eq!(unique_display_name("DVD", Vec::<String>::new()), "DVD");
         assert_eq!(
@@ -3455,10 +3692,10 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut app = StudioApp::new_with_ctx(ctx, false);
-        app.start_project_with_preset("dvd-5-120mm", "Повтор");
-        assert_eq!(app.project.name, "Повтор");
-        app.start_project_with_preset("dvd-5-120mm", "Повтор");
-        assert_eq!(app.project.name, "Повтор (2)");
-        assert_eq!(app.launcher_project_name, "Повтор (2)");
+        app.start_project_with_preset("dvd-5-120mm", tr("Повтор"));
+        assert_eq!(app.project.name, tr("Повтор"));
+        app.start_project_with_preset("dvd-5-120mm", tr("Повтор"));
+        assert_eq!(app.project.name, tr("Повтор (2)"));
+        assert_eq!(app.launcher_project_name, tr("Повтор (2)"));
     }
 }

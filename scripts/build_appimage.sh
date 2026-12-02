@@ -6,6 +6,10 @@ DIST_DIR="${ROOT_DIR}/dist"
 APPDIR="${DIST_DIR}/DiscImageStudio.AppDir"
 ARCH="$(uname -m)"
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${ROOT_DIR}/Cargo.toml")"
+if [ -z "${VERSION}" ]; then
+    echo "Ошибка: не удалось прочитать версию workspace из Cargo.toml." >&2
+    exit 1
+fi
 
 copy_burn_tool() {
     local name="$1"
@@ -46,12 +50,14 @@ rm -rf "${APPDIR}"
 mkdir -p "${APPDIR}/usr/bin" \
          "${APPDIR}/usr/lib" \
          "${APPDIR}/usr/share/applications" \
-         "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
+         "${APPDIR}/usr/share/icons/hicolor/256x256/apps" \
+         "${APPDIR}/usr/share/metainfo"
 
 install -m 755 "${ROOT_DIR}/target/release/disc-image-studio" "${APPDIR}/usr/bin/disc-image-studio"
 install -m 755 "${ROOT_DIR}/target/release/disc-studio" "${APPDIR}/usr/bin/disc-studio"
 install -m 644 "${ROOT_DIR}/assets/disc-image-studio.png" "${APPDIR}/disc-image-studio.png"
 install -m 644 "${ROOT_DIR}/assets/disc-image-studio.png" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/disc-image-studio.png"
+install -m 644 "${ROOT_DIR}/packaging/io.github.imexoqq.DiscImageStudio.appdata.xml" "${APPDIR}/usr/share/metainfo/io.github.imexoqq.DiscImageStudio.appdata.xml"
 
 echo "      Включение инструментов прожига и их библиотек..."
 BUNDLED_BURN_TOOLS=()
@@ -84,20 +90,20 @@ for license in "${ROOT_DIR}/packaging/licenses/"*.txt; do
     install -m 644 "$license" "${LICENSE_DIR}/$(basename "$license")"
 done
 
-cat > "${APPDIR}/disc-image-studio.desktop" << 'EOF'
+cat > "${APPDIR}/io.github.imexoqq.DiscImageStudio.desktop" << 'EOF'
 [Desktop Entry]
 Name=DiscImageStudio
 GenericName=Disc Image Studio (Rust)
-Comment=Рисование на CD/DVD/BD (LabelFlash / DiscT@2), калибровка и прожиг
+Comment=Disc artwork, calibration, and writing on CD/DVD/BD (LabelFlash / DiscT@2)
 Exec=disc-image-studio
 Icon=disc-image-studio
 Terminal=false
 Type=Application
-Categories=AudioVideo;DiscBurning;Utility;
+Categories=AudioVideo;DiscBurning;
 Keywords=disc;burn;dvd;cd;bluray;labelflash;calibration;
 StartupWMClass=disc-image-studio
 EOF
-cp "${APPDIR}/disc-image-studio.desktop" "${APPDIR}/usr/share/applications/disc-image-studio.desktop"
+cp "${APPDIR}/io.github.imexoqq.DiscImageStudio.desktop" "${APPDIR}/usr/share/applications/io.github.imexoqq.DiscImageStudio.desktop"
 
 cat > "${APPDIR}/AppRun" << 'EOF'
 #!/usr/bin/env bash
@@ -121,10 +127,14 @@ elif [ -x "${ROOT_DIR}/tools/appimagetool-${ARCH}.AppImage" ]; then
 fi
 
 OUT_APPIMAGE="${DIST_DIR}/DiscImageStudio-${VERSION}-${ARCH}.AppImage"
+COMPAT_APPIMAGE="${DIST_DIR}/DiscImageStudio-${ARCH}.AppImage"
 if [ -n "${TOOL}" ]; then
     ARCH="${ARCH}" "${TOOL}" "${APPDIR}" "${OUT_APPIMAGE}"
-    ln -sfn "$(basename "${OUT_APPIMAGE}")" "${DIST_DIR}/DiscImageStudio-${ARCH}.AppImage"
+    ln -sfn "$(basename "${OUT_APPIMAGE}")" "${COMPAT_APPIMAGE}"
+    sha256sum "${OUT_APPIMAGE}" > "${OUT_APPIMAGE}.sha256"
     echo "[4/4] Готово! AppImage собран: ${OUT_APPIMAGE}"
+    echo "      SHA-256: ${OUT_APPIMAGE}.sha256"
+    echo "      Симлинк совместимости: ${COMPAT_APPIMAGE}"
 else
     echo "[4/4] AppDir собран: ${APPDIR}"
     echo "Внимание: appimagetool не найден в PATH или ./tools/."

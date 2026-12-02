@@ -2,6 +2,7 @@ use eframe::egui;
 use disc_burn::SpeedPolicy;
 use disc_core::{CalibrationPattern, DiscFamily, DvdReadCompatibilityMode};
 
+use crate::i18n::tr;
 use crate::app::{CalibStage, StudioApp, WorkspaceMode};
 use crate::canvas::{
     draw_photo_contour_canvas, draw_rectified_calibration_canvas, PhotoContourKind,
@@ -16,9 +17,17 @@ use crate::theme::{badge, file_chip, next_step_button, section_card, split_colum
 
 fn pattern_label_ru(pat: CalibrationPattern) -> &'static str {
     match pat {
-        CalibrationPattern::Coarse => "1. Грубая (Coarse: 3 полосы + угловой сдвиг)",
-        CalibrationPattern::Boundary => "2. Волна (Boundary: уточнение после Coarse)",
-        CalibrationPattern::Fine => "3. Точная (Fine: кольца + крест c1..c3)",
+        CalibrationPattern::Coarse => tr("1. Грубая — первый проход"),
+        CalibrationPattern::Boundary => tr("2. Волна — уточнение после грубой"),
+        CalibrationPattern::Fine => tr("3. Точная — финальная настройка"),
+    }
+}
+
+fn pattern_summary_ru(pat: CalibrationPattern) -> &'static str {
+    match pat {
+        CalibrationPattern::Coarse => tr("Определяет основные границы записываемой области."),
+        CalibrationPattern::Boundary => tr("Уточняет границы по волнообразной линии."),
+        CalibrationPattern::Fine => tr("Проверяет геометрию по кольцам и перекрестию."),
     }
 }
 
@@ -132,20 +141,21 @@ fn show_step_target(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::
 }
 
 fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::ThemePalette) {
+    let advanced = app.settings.show_advanced;
     egui::ScrollArea::vertical().id_salt("c_step1_l").show(ui, |ui| {
-        section_card(ui, pal, "1. Базовый тип диска, скорость и мишень", |ui| {
+        section_card(ui, pal, tr("1. Тип диска и калибровочная мишень"), |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Название калибровки:");
+                ui.label(tr("Название калибровки:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut app.new_preset_name)
                         .desired_width((ui.available_width() - 10.0).clamp(120.0, 260.0)),
                 )
-                .on_hover_text("Имя используется для файла мишени (<Имя>_coarse/boundary/fine.iso) и итогового пресета");
+                .on_hover_text(tr("Имя используется для файла мишени (<Имя>_coarse/boundary/fine.iso) и итогового пресета"));
             });
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label("Семейство:");
+                ui.label(tr("Семейство:"));
                 for fam in [DiscFamily::Dvd, DiscFamily::Cd, DiscFamily::BluRay] {
                     if ui.selectable_label(app.calib_gen_params.family == fam, fam.label()).clicked() {
                         app.calib_gen_params.family = fam;
@@ -169,27 +179,29 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label("Секторов диска:");
-                let mut total_sec = app.calib_gen_params.total_sectors;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut total_sec)
-                            .speed(512.0)
-                            .range(1_000..=30_000_000),
-                    )
-                    .on_hover_text("Фактическое число секторов болванки (TotalSectors) — влияет на шаг спирали и точность радиусов")
-                    .changed()
-                {
-                    app.calib_sectors_user_edited = true;
-                    app.calib_gen_params.total_sectors = total_sec;
-                    app.calib_gen_params.usable_sectors = if app.calib_gen_params.family == DiscFamily::Cd {
-                        total_sec.saturating_sub(2).max(1)
-                    } else {
-                        total_sec
-                    };
-                    app.calib_params.total_sectors = app.calib_gen_params.total_sectors;
-                    app.calib_params.usable_sectors = app.calib_gen_params.usable_sectors;
-                    app.calib_target_dirty = true;
+                if advanced {
+                    ui.label(tr("Секторов диска:"));
+                    let mut total_sec = app.calib_gen_params.total_sectors;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut total_sec)
+                                .speed(512.0)
+                                .range(1_000..=30_000_000),
+                        )
+                        .on_hover_text(tr("Фактическое число секторов болванки; влияет на геометрию мишени"))
+                        .changed()
+                    {
+                        app.calib_sectors_user_edited = true;
+                        app.calib_gen_params.total_sectors = total_sec;
+                        app.calib_gen_params.usable_sectors = if app.calib_gen_params.family == DiscFamily::Cd {
+                            total_sec.saturating_sub(2).max(1)
+                        } else {
+                            total_sec
+                        };
+                        app.calib_params.total_sectors = app.calib_gen_params.total_sectors;
+                        app.calib_params.usable_sectors = app.calib_gen_params.usable_sectors;
+                        app.calib_target_dirty = true;
+                    }
                 }
                 let has_media_sectors = app
                     .media_info
@@ -197,8 +209,8 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
                     .map(|m| m.present && m.total_sectors > 0)
                     .unwrap_or(false);
                 if ui
-                    .button("Считать с диска")
-                    .on_hover_text("Опросить привод и подставить реальное число секторов (TotalSectors) вставленной болванки")
+                    .button(tr("Определить объём диска"))
+                    .on_hover_text(tr("Считать фактический объём вставленного диска"))
                     .clicked()
                 {
                     app.calib_sectors_user_edited = false;
@@ -208,59 +220,64 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
                 if has_media_sectors {
                     if let Some(ref m) = app.media_info {
                         let gb = (m.capacity_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-                        ui.label(
-                            egui::RichText::new(format!("в приводе: {} сект. ({:.2} ГБ)", m.total_sectors, gb))
-                                .size(11.0)
-                                .color(pal.success),
-                        );
+                        let text = if advanced {
+                            crate::tf!("{} секторов ({:.2} ГБ)","{} sectors ({:.2} GB)", m.total_sectors, gb)
+                        } else {
+                            crate::tf!("Объём определён: {:.2} ГБ","Capacity detected: {:.2} GB", gb)
+                        };
+                        ui.label(egui::RichText::new(text).size(11.0).color(pal.success));
                     }
                 }
             });
 
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Скорость калибровки:");
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut app.calib_burn_speed)
-                            .speed(0.1)
-                            .range(0.1..=52.0)
-                            .fixed_decimals(1)
-                            .suffix("x"),
-                    )
-                    .on_hover_text("Скорость прожига калибровочной мишени от 0.1x (например 0.7x, 2.4x, 4.0x; передаётся точно без округления)")
-                    .changed()
-                {
-                    app.burn_custom_speed = app.calib_burn_speed;
-                    app.burn_speed_policy = SpeedPolicy::Exact(app.calib_burn_speed);
-                }
-            });
+            if advanced {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(tr("Точная скорость мишени:"));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut app.calib_burn_speed)
+                                .speed(0.1)
+                                .range(0.1..=52.0)
+                                .fixed_decimals(1)
+                                .suffix("x"),
+                        )
+                        .on_hover_text(tr("Ручная скорость записи мишени без округления"))
+                        .changed()
+                    {
+                        app.burn_custom_speed = app.calib_burn_speed;
+                        app.burn_speed_policy = SpeedPolicy::Exact(app.calib_burn_speed);
+                    }
+                });
+            }
 
             if app.calib_gen_params.family == DiscFamily::Dvd {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Защита записи DVD:");
-                    let combo_w = (ui.available_width() - 4.0).clamp(180.0, 265.0);
-                    egui::ComboBox::from_id_salt("calib_dvd_compat")
-                        .width(combo_w)
-                        .selected_text(app.calib_gen_params.dvd_read_compatibility.display_name_ru())
-                        .show_ui(ui, |ui| {
-                            for mode in DvdReadCompatibilityMode::ALL {
-                                if ui
-                                    .selectable_value(
-                                        &mut app.calib_gen_params.dvd_read_compatibility,
-                                        mode,
-                                        mode.display_name_ru(),
-                                    )
-                                    .clicked()
-                                {
-                                    app.calib_params.dvd_read_compatibility = mode;
-                                    app.calib_dvd_compat_user_chosen = true;
-                                    app.calib_target_dirty = true;
+                if advanced {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr("Защита записи DVD:"));
+                        let combo_w = (ui.available_width() - 4.0).clamp(180.0, 265.0);
+                        egui::ComboBox::from_id_salt("calib_dvd_compat")
+                            .width(combo_w)
+                            .selected_text(tr(app.calib_gen_params.dvd_read_compatibility.display_name_ru()))
+                            .show_ui(ui, |ui| {
+                                for mode in DvdReadCompatibilityMode::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut app.calib_gen_params.dvd_read_compatibility,
+                                            mode,
+                                            tr(mode.display_name_ru()),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.calib_params.dvd_read_compatibility = mode;
+                                        app.calib_dvd_compat_user_chosen = true;
+                                        app.calib_target_dirty = true;
+                                    }
                                 }
-                            }
-                        });
-                });
+                            });
+                    });
+                }
                 let is_rw = app
                     .media_info
                     .as_ref()
@@ -272,19 +289,19 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
                         DvdReadCompatibilityMode::Off | DvdReadCompatibilityMode::WriteSafeLight
                     )
                 {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Совет для RW: выберите «{}», чтобы привод не срывался в SK=3h WRITE ERROR на паттерне «Волна».",
-                            DvdReadCompatibilityMode::WriteSafeStrong.display_name_ru()
-                        ))
-                        .size(11.0)
-                        .color(pal.warning),
-                    );
+                    let advice = if advanced {
+                        crate::tf!("Совет для RW: выберите «{}», чтобы снизить риск ошибки записи мишени «Волна».","Tip for RW: choose “{}” to reduce the risk of write errors on the Boundary target.",
+                            tr(DvdReadCompatibilityMode::WriteSafeStrong.display_name_ru())
+                        )
+                    } else {
+                        tr("Если мишень «Волна» не записывается на этот RW, включите «Расширенные настройки» и выберите усиленную защиту записи DVD.").into()
+                    };
+                    ui.label(egui::RichText::new(advice).size(11.0).color(pal.warning));
                 }
             }
 
             ui.add_space(6.0);
-            ui.label("Назначение паттернов:");
+            ui.label(tr("Назначение паттернов:"));
             for pat in CalibrationPattern::ALL {
                 let selected = app.calib_session.pattern == pat;
                 if ui.selectable_label(selected, pattern_label_ru(pat)).clicked() {
@@ -294,14 +311,19 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
                     app.calib_last_fit = None;
                     app.calib_show_predicted = false;
                 }
-                ui.label(egui::RichText::new(pat.description_ru()).size(11.0).color(pal.text_muted));
+                let description = if advanced {
+                    tr(pat.description_ru())
+                } else {
+                    pattern_summary_ru(pat)
+                };
+                ui.label(egui::RichText::new(description).size(12.0).color(pal.text_muted));
             }
             if app.calib_session.pattern == CalibrationPattern::Boundary
                 && app.calib_session.coarse_rms_mm.is_none()
             {
                 ui.add_space(2.0);
                 ui.label(
-                    egui::RichText::new("Важно: сначала пройдите «1. Грубая (Coarse)». Если прожечь «Boundary» до грубой калибровки, из-за отклонения R_in/R_out на диске вместо волны появятся частые полосы.")
+                    egui::RichText::new(tr("Важно: сначала пройдите «1. Грубая (Coarse)». Если прожечь «Boundary» до грубой калибровки, из-за отклонения R_in/R_out на диске вместо волны появятся частые полосы."))
                         .size(11.0)
                         .color(pal.warning),
                 );
@@ -312,7 +334,7 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
             {
                 ui.add_space(2.0);
                 ui.label(
-                    egui::RichText::new("Совет: сначала откалибруйте «Грубую» (и при необходимости «Волну») — без этого лучи «Fine» могут сместиться.")
+                    egui::RichText::new(tr("Совет: сначала откалибруйте «Грубую» (и при необходимости «Волну») — без этого лучи «Fine» могут сместиться."))
                         .size(11.0)
                         .color(pal.warning),
                 );
@@ -330,18 +352,19 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
             {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Параметры генерации мишени: R_in={:.4}, R_out={:.4} мм",
-                            app.calib_gen_params.inner_radius_mm, app.calib_gen_params.outer_radius_mm
-                        ))
-                        .size(11.0)
-                        .color(pal.text_muted),
-                    );
+                    if advanced {
+                        ui.label(
+                            egui::RichText::new(crate::tf!("Параметры генерации мишени: R_in={:.4}, R_out={:.4} мм","Target generation parameters: R_in={:.4}, R_out={:.4} mm",
+                                app.calib_gen_params.inner_radius_mm, app.calib_gen_params.outer_radius_mm
+                            ))
+                            .size(11.0)
+                            .color(pal.text_muted),
+                        );
+                    }
                     if params_differ
                         && ui
-                            .button("Применить найденные параметры")
-                            .on_hover_text("Подставить калиброванные R_in/R_out и коэффициенты c1..c3 перед прожигом следующей мишени")
+                            .button(tr("Применить найденные параметры"))
+                            .on_hover_text(tr("Использовать результат калибровки при создании следующей мишени"))
                             .clicked()
                     {
                         app.apply_calib_params_to_target();
@@ -349,31 +372,33 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
                 });
             }
 
-            let rb_stats = app.calib_readback_stats;
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let c_col = if rb_stats.readback_contrast_pct >= 65.0 {
-                    pal.success
-                } else {
-                    pal.warning
-                };
-                badge(
-                    ui,
-                    &format!("Readback-контраст: {:.0}%", rb_stats.readback_contrast_pct),
-                    c_col,
-                );
-                badge(
-                    ui,
-                    &format!("Тёмная площадь: {:.0}%", rb_stats.dark_fraction * 100.0),
-                    pal.accent,
-                );
-                if app.calib_gen_params.family == DiscFamily::Dvd && rb_stats.rw_safe {
-                    badge(ui, "Защита RW активна", pal.success);
-                }
-            });
+            if advanced {
+                let rb_stats = app.calib_readback_stats;
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let c_col = if rb_stats.readback_contrast_pct >= 65.0 {
+                        pal.success
+                    } else {
+                        pal.warning
+                    };
+                    badge(
+                        ui,
+                        &crate::tf!("Readback-контраст: {:.0}%","Readback contrast: {:.0}%", rb_stats.readback_contrast_pct),
+                        c_col,
+                    );
+                    badge(
+                        ui,
+                        &crate::tf!("Тёмная площадь: {:.0}%","Dark area: {:.0}%", rb_stats.dark_fraction * 100.0),
+                        pal.accent,
+                    );
+                    if app.calib_gen_params.family == DiscFamily::Dvd && rb_stats.rw_safe {
+                        badge(ui, tr("Защита RW активна"), pal.success);
+                    }
+                });
+            }
             ui.label(
                 egui::RichText::new(
-                    "Съёмка для калибровки: на RW начинайте с Coarse/Boundary и направляйте свет сбоку под углом 30–45° к диску (без прямой вспышки).",
+                    tr("Для фотографии направьте свет сбоку под углом 30–45° к диску и не используйте прямую вспышку."),
                 )
                 .size(11.0)
                 .color(pal.text_muted),
@@ -388,9 +413,9 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
             let is_cd = app.calib_gen_params.family == DiscFamily::Cd;
             if ui
                 .add_enabled(app.active_job.is_none(), |ui: &mut egui::Ui| {
-                    icon_button(ui, AppIcon::Save, "Сгенерировать образ мишени...")
+                    icon_button(ui, AppIcon::Save, tr("Сгенерировать образ мишени..."))
                 })
-                .on_hover_text("Создать образ мишени (<Название>_<этап>) и парный файл сессии .calib.json")
+                .on_hover_text(tr("Создать образ мишени (<Название>_<этап>) и парный файл сессии .calib.json"))
                 .clicked()
             {
                 if let Some(p) = pick_output_image(&default_name, is_cd) {
@@ -400,8 +425,8 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
         });
 
         ui.add_space(8.0);
-        if next_step_button(ui, pal, true, "Далее: Загрузить фото и выровнять перспективу")
-            .on_hover_text("Перейти к фото прожжённого диска и разметке внешнего/внутреннего края")
+        if next_step_button(ui, pal, true, tr("Далее: Загрузить фото и выровнять перспективу"))
+            .on_hover_text(tr("Перейти к фото прожжённого диска и разметке внешнего/внутреннего края"))
             .clicked()
         {
             app.mode = WorkspaceMode::CalibrationWizard(CalibStage::PhotoRectify);
@@ -411,8 +436,8 @@ fn step1_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::Th
 
 fn step1_preview_and_burn(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::ThemePalette) {
     egui::ScrollArea::vertical().id_salt("c_step1_r").show(ui, |ui| {
-        section_card(ui, pal, "Превью выбранной мишени", |ui| {
-            let side = 260.0_f32.min(ui.available_width() - 16.0);
+        section_card(ui, pal, tr("Превью выбранной мишени"), |ui| {
+            let side = 180.0_f32.min(ui.available_width() - 16.0);
             if let Some(ref tex) = app.calib_target_tex {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
                 ui.painter().image(
@@ -507,16 +532,16 @@ fn draw_step2_controls(
     ui: &mut egui::Ui,
     pal: &crate::theme::ThemePalette,
 ) {
-                    section_card(ui, pal, "2. Контур диска: сначала точки, затем расчёт", |ui| {
+                    section_card(ui, pal, tr("2. Контур диска: сначала точки, затем расчёт"), |ui| {
                         ui.horizontal_wrapped(|ui| {
                             let _ = file_chip(
                                 ui,
                                 pal,
                                 &app.calib_session.photo_path,
-                                "Фото не загружено",
+                                tr("Фото не загружено"),
                             );
-                            if icon_button(ui, AppIcon::Camera, "Открыть фото...")
-                                .on_hover_text("Загрузить фото прожжённого калибровочного диска")
+                            if icon_button(ui, AppIcon::Camera, tr("Открыть фото..."))
+                                .on_hover_text(tr("Загрузить фото прожжённого калибровочного диска"))
                                 .clicked()
                             {
                                 if let Some(p) = pick_image_file() {
@@ -527,11 +552,11 @@ fn draw_step2_controls(
 
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("Физический диск:");
+                            ui.label(tr("Физический диск:"));
                             if ui
                                 .selectable_label(
                                     (app.calib_session.physical_outer_mm - 60.0).abs() < 0.5,
-                                    "120 мм (R=60)",
+                                    tr("120 мм (R=60)"),
                                 )
                                 .clicked()
                             {
@@ -540,7 +565,7 @@ fn draw_step2_controls(
                             if ui
                                 .selectable_label(
                                     (app.calib_session.physical_outer_mm - 40.0).abs() < 0.5,
-                                    "80 мм (R=40)",
+                                    tr("80 мм (R=40)"),
                                 )
                                 .clicked()
                             {
@@ -549,7 +574,7 @@ fn draw_step2_controls(
                         });
 
                         ui.add_space(6.0);
-                        ui.label("Активный контур (стрелки: 1 px):");
+                        ui.label(tr("Активный контур (стрелки: 1 px):"));
                         ui.horizontal_wrapped(|ui| {
                             for kind in [PhotoContourKind::OuterRim, PhotoContourKind::CenterHole] {
                                 ui.selectable_value(&mut app.calib_ring_mode, kind, kind.label_ru());
@@ -560,33 +585,33 @@ fn draw_step2_controls(
                         ui.horizontal_wrapped(|ui| {
                             badge(
                                 ui,
-                                &format!("Край: {} т.", app.calib_session.outer_points.len()),
+                                &crate::tf!("Край: {} т.","Edge: {} pts", app.calib_session.outer_points.len()),
                                 PhotoContourKind::OuterRim.color(),
                             );
                             badge(
                                 ui,
-                                &format!("Отв.: {} т.", app.calib_session.hole_points.len()),
+                                &crate::tf!("Отв.: {} т.","Hole: {} pts", app.calib_session.hole_points.len()),
                                 PhotoContourKind::CenterHole.color(),
                             );
                         });
 
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            if icon_button(ui, AppIcon::Sparkles, "Авто-контур (CV)")
-                                .on_hover_text("Найти внешний край и центральное отверстие компьютерным зрением")
+                            if icon_button(ui, AppIcon::Sparkles, tr("Авто-контур (CV)"))
+                                .on_hover_text(tr("Найти внешний край и центральное отверстие компьютерным зрением"))
                                 .clicked()
                             {
                                 app.run_cv_auto_contours();
                             }
                             if ui
-                                .button("Авто 6+6 (сетка)")
-                                .on_hover_text("Сбросить точки в стандартное кольцо 6+6")
+                                .button(tr("Авто 6+6 (сетка)"))
+                                .on_hover_text(tr("Сбросить точки в стандартное кольцо 6+6"))
                                 .clicked()
                             {
                                 app.auto_suggest_photo_contours();
                             }
-                            if icon_button(ui, AppIcon::Trash, "Очистить")
-                                .on_hover_text("Очистить точки активного контура")
+                            if icon_button(ui, AppIcon::Trash, tr("Очистить"))
+                                .on_hover_text(tr("Очистить точки активного контура"))
                                 .clicked()
                             {
                                 app.push_calib_undo();
@@ -604,14 +629,14 @@ fn draw_step2_controls(
 
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            if icon_button(ui, AppIcon::Target, "Рассчитать контуры")
-                                .on_hover_text("Построить вписанные окружности после расстановки точек")
+                            if icon_button(ui, AppIcon::Target, tr("Рассчитать контуры"))
+                                .on_hover_text(tr("Построить вписанные окружности после расстановки точек"))
                                 .clicked()
                             {
                                 app.recompute_calibration_circles();
                             }
-                            ui.checkbox(&mut app.calib_show_photo_circles, "Показать окружности")
-                                .on_hover_text("Отрисовать аппроксимирующие круги поверх точек");
+                            ui.checkbox(&mut app.calib_show_photo_circles, tr("Показать окружности"))
+                                .on_hover_text(tr("Отрисовать аппроксимирующие круги поверх точек"));
                         });
 
                         if app.calib_show_photo_circles {
@@ -620,8 +645,7 @@ fn draw_step2_controls(
                             {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "Край: R={:.1} px (RMS {:.2}) • Отв.: R={:.1} px",
+                                    egui::RichText::new(crate::tf!("Край: R={:.1} px (RMS {:.2}) • Отв.: R={:.1} px","Edge: R={:.1} px (RMS {:.2}) • Hole: R={:.1} px",
                                         out_f.r, out_f.rms, hole_f.r
                                     ))
                                     .size(11.5)
@@ -632,16 +656,16 @@ fn draw_step2_controls(
 
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if icon_button(ui, AppIcon::FolderOpen, "Сессия")
-                                .on_hover_text("Загрузить сохранённую сессию калибровки JSON")
+                            if icon_button(ui, AppIcon::FolderOpen, tr("Открыть"))
+                                .on_hover_text(tr("Загрузить сохранённую сессию калибровки JSON"))
                                 .clicked()
                             {
                                 if let Some(p) = pick_calibration_session_open() {
                                     app.load_calibration_session_file(ctx, &p);
                                 }
                             }
-                            if icon_button(ui, AppIcon::Save, "Сессия")
-                                .on_hover_text("Сохранить текущую сессию калибровки в JSON")
+                            if icon_button(ui, AppIcon::Save, tr("Сохранить"))
+                                .on_hover_text(tr("Сохранить текущую сессию калибровки в JSON"))
                                 .clicked()
                             {
                                 if let Some(p) =
@@ -661,9 +685,9 @@ fn draw_step2_controls(
                         ui,
                         pal,
                         ready_rectify,
-                        "Выровнять перспективу и перейти к разметке",
+                        tr("Выровнять перспективу и перейти к разметке"),
                     )
-                    .on_hover_text("Вычислить 7-DOF гомографию и перевести диск в миллиметры")
+                    .on_hover_text(tr("Вычислить 7-DOF гомографию и перевести диск в миллиметры"))
                     .clicked()
                     {
                         app.rectify_calibration_photo(ctx);
@@ -783,7 +807,7 @@ fn draw_step3_canvas(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme:
 }
 
 fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::theme::ThemePalette) {
-                    section_card(ui, pal, "3. Разметка по типу мишени", |ui| {
+                    section_card(ui, pal, tr("3. Разметка по типу мишени"), |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for pat in CalibrationPattern::ALL {
                                 if ui
@@ -806,8 +830,8 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                         ui.separator();
 
                         ui.horizontal_wrapped(|ui| {
-                            if icon_button(ui, AppIcon::Sparkles, "Авто-разметка (CV)")
-                                .on_hover_text("Автоматически найти линии/границы активного паттерна на диске")
+                            if icon_button(ui, AppIcon::Sparkles, tr("Авто-разметка (CV)"))
+                                .on_hover_text(tr("Автоматически найти линии/границы активного паттерна на диске"))
                                 .clicked()
                             {
                                 app.run_cv_auto_trace();
@@ -816,7 +840,7 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                 .add_enabled(!app.calib_undo.is_empty(), |ui: &mut egui::Ui| {
                                     icon_button(ui, AppIcon::Undo, "")
                                 })
-                                .on_hover_text("Отменить (Ctrl+Z)")
+                                .on_hover_text(tr("Отменить (Ctrl+Z)"))
                                 .clicked()
                             {
                                 app.undo_calib();
@@ -825,7 +849,7 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                 .add_enabled(!app.calib_redo.is_empty(), |ui: &mut egui::Ui| {
                                     icon_button(ui, AppIcon::Redo, "")
                                 })
-                                .on_hover_text("Повторить (Ctrl+Y)")
+                                .on_hover_text(tr("Повторить (Ctrl+Y)"))
                                 .clicked()
                             {
                                 app.redo_calib();
@@ -836,9 +860,9 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
 
                         match app.calib_session.pattern {
                             CalibrationPattern::Coarse => {
-                                ui.checkbox(&mut app.calib_snap_ray, "Держать точки B1..B6 на луче");
+                                ui.checkbox(&mut app.calib_snap_ray, tr("Держать точки B1..B6 на луче"));
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label("Активный край:");
+                                    ui.label(tr("Активный край:"));
                                     for e in 0..6 {
                                         let filled =
                                             app.calib_session.band_edges.iter().any(|b| b.edge == e);
@@ -850,12 +874,12 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                         if ui
                                             .selectable_label(app.calib_active_band_edge == e, label)
                                             .on_hover_text(match e {
-                                                0 => "B1: внутренняя граница крайней внутренней полосы",
-                                                1 => "B2: внешняя граница крайней внутренней полосы",
-                                                2 => "B3: внутренняя граница средней полосы",
-                                                3 => "B4: внешняя граница средней полосы",
-                                                4 => "B5: внутренняя граница крайней внешней полосы",
-                                                _ => "B6: внешняя граница крайней внешней полосы",
+                                                0 => tr("B1: внутренняя граница крайней внутренней полосы"),
+                                                1 => tr("B2: внешняя граница крайней внутренней полосы"),
+                                                2 => tr("B3: внутренняя граница средней полосы"),
+                                                3 => tr("B4: внешняя граница средней полосы"),
+                                                4 => tr("B5: внутренняя граница крайней внешней полосы"),
+                                                _ => tr("B6: внешняя граница крайней внешней полосы"),
                                             })
                                             .clicked()
                                         {
@@ -863,15 +887,14 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                         }
                                     }
                                 });
-                                ui.label(format!(
-                                    "Отмечено краёв: {} из 6 (обязательны B1, B2, B5, B6)",
+                                ui.label(crate::tf!("Отмечено краёв: {} из 6 (обязательны B1, B2, B5, B6)","Edges marked: {} of 6 (B1, B2, B5, B6 required)",
                                     app.calib_session.band_edges.len()
                                 ));
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Выровнять по лучу").clicked() {
+                                    if ui.button(tr("Выровнять по лучу")).clicked() {
                                         app.align_calibration_points_to_ray();
                                     }
-                                    if icon_button(ui, AppIcon::Trash, "Очистить B1..B6").clicked() {
+                                    if icon_button(ui, AppIcon::Trash, tr("Очистить B1..B6")).clicked() {
                                         app.push_calib_undo();
                                         app.calib_session.band_edges.clear();
                                         app.calib_active_band_edge = 0;
@@ -888,8 +911,7 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                 }
                                 ui.horizontal_wrapped(|ui| {
                                     for i in 0..app.calib_boundary_segments.len() {
-                                        let label = format!(
-                                            "Волна {} ({})",
+                                        let label = crate::tf!("Волна {} ({})","Boundary {} ({})",
                                             i + 1,
                                             app.calib_boundary_segments[i].points_mm.len()
                                         );
@@ -901,8 +923,8 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                     }
                                 });
                                 ui.horizontal_wrapped(|ui| {
-                                    if icon_button(ui, AppIcon::Plus, "Сегмент")
-                                        .on_hover_text("Добавить новую кривую волны (расчётная волна скрыта до вычисления)")
+                                    if icon_button(ui, AppIcon::Plus, tr("Сегмент"))
+                                        .on_hover_text(tr("Добавить новую кривую волны (расчётная волна скрыта до вычисления)"))
                                         .clicked()
                                     {
                                         app.push_calib_undo();
@@ -922,7 +944,7 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                             app.calib_boundary_segments.len() - 1;
                                         app.calib_show_predicted = false;
                                     }
-                                    if icon_button(ui, AppIcon::Trash, "Очистить").clicked() {
+                                    if icon_button(ui, AppIcon::Trash, tr("Очистить")).clicked() {
                                         app.push_calib_undo();
                                         if let Some(s) = app
                                             .calib_boundary_segments
@@ -935,14 +957,14 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                 });
                                 ui.checkbox(
                                     &mut app.calib_show_predicted,
-                                    "Показать расчётную волну для сравнения",
+                                    tr("Показать расчётную волну для сравнения"),
                                 )
-                                .on_hover_text("Отображается после расчёта, чтобы не мешать разметке");
+                                .on_hover_text(tr("Отображается после расчёта, чтобы не мешать разметке"));
                             }
                             CalibrationPattern::Fine => {
                                 ui.label(
                                     egui::RichText::new(
-                                        "Кольца (каждые 4 мм) + крест 0/90/180/270°: при ошибке шага лучи гнутся в спираль. Нажмите «Авто-разметка» или отметьте лучи:",
+                                        tr("Кольца (каждые 4 мм) + крест 0/90/180/270°: при ошибке шага лучи гнутся в спираль. Нажмите «Авто-разметка» или отметьте лучи:"),
                                     )
                                     .size(11.0)
                                     .color(pal.text_muted),
@@ -950,16 +972,15 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                 if !app.calib_session.fine_ring_radii_mm.is_empty() {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
-                                            egui::RichText::new(format!(
-                                                "Обнаружено концентрических колец (CV): {}",
+                                            egui::RichText::new(crate::tf!("Обнаружено концентрических колец (CV): {}","Concentric rings detected (CV): {}",
                                                 app.calib_session.fine_ring_radii_mm.len()
                                             ))
                                             .size(11.0)
                                             .color(pal.accent),
                                         );
                                         if ui
-                                            .small_button("Сбросить кольца")
-                                            .on_hover_text("Очистить авто-найденные кольца, если размечаете лучи креста вручную")
+                                            .small_button(tr("Сбросить кольца"))
+                                            .on_hover_text(tr("Очистить авто-найденные кольца, если размечаете лучи креста вручную"))
                                             .clicked()
                                         {
                                             app.calib_session.fine_ring_radii_mm.clear();
@@ -975,13 +996,13 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                 ui.horizontal_wrapped(|ui| {
                                     for i in 0..app.calib_fine_arms.len() {
                                         let cnt = app.calib_fine_arms[i].points_mm.len();
-                                        let label = format!("Кривая {} ({})", i + 1, cnt);
+                                        let label = crate::tf!("Кривая {} ({})","Curve {} ({})", i + 1, cnt);
                                         ui.selectable_value(&mut app.calib_active_fine_arm, i, label);
                                     }
                                 });
                                 ui.horizontal_wrapped(|ui| {
-                                    if icon_button(ui, AppIcon::Plus, "Кривая")
-                                        .on_hover_text("Добавить дополнительную кривую/фрагмент спирального луча")
+                                    if icon_button(ui, AppIcon::Plus, tr("Кривая"))
+                                        .on_hover_text(tr("Добавить дополнительную кривую/фрагмент спирального луча"))
                                         .clicked()
                                     {
                                         app.push_calib_undo();
@@ -1001,8 +1022,8 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                         app.calib_show_predicted = false;
                                     }
                                     if app.calib_fine_arms.len() > 1
-                                        && icon_button(ui, AppIcon::Trash, "Удалить")
-                                            .on_hover_text("Удалить выбранную кривую")
+                                        && icon_button(ui, AppIcon::Trash, tr("Удалить"))
+                                            .on_hover_text(tr("Удалить выбранную кривую"))
                                             .clicked()
                                     {
                                         app.push_calib_undo();
@@ -1012,19 +1033,21 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                             app.calib_active_fine_arm.min(app.calib_fine_arms.len() - 1);
                                         app.calib_show_predicted = false;
                                     }
-                                    ui.checkbox(&mut app.calib_fit_cubic, "Кубический шаг c1..c3")
-                                        .on_hover_text("Оценивать c1, c2, c3 по спиральному изгибу");
+                                    if app.settings.show_advanced {
+                                        ui.checkbox(&mut app.calib_fit_cubic, tr("Кубический шаг c1..c3"))
+                                            .on_hover_text(tr("Оценивать c1, c2, c3 по спиральному изгибу"));
+                                    }
                                 });
                                 ui.checkbox(
                                     &mut app.calib_show_predicted,
-                                    "Показать расчётные спирали",
+                                    tr("Показать расчётные спирали"),
                                 );
                             }
                         }
 
                         ui.add_space(8.0);
-                        if icon_button(ui, AppIcon::Crosshair, "Вычислить калибровку")
-                            .on_hover_text("Решить геометрию и обновить сквозные параметры диска")
+                        if icon_button(ui, AppIcon::Crosshair, tr("Вычислить калибровку"))
+                            .on_hover_text(tr("Решить геометрию и обновить сквозные параметры диска"))
                             .clicked()
                         {
                             app.solve_calibration_stage();
@@ -1035,7 +1058,7 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                             if !worst.is_empty() {
                                 ui.add_space(5.0);
                                 ui.label(
-                                    egui::RichText::new("Ошибки разметки (нажмите для выбора):")
+                                    egui::RichText::new(tr("Ошибки разметки (нажмите для выбора):"))
                                         .size(11.5)
                                         .color(pal.text_muted),
                                 );
@@ -1052,19 +1075,17 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                         continue;
                                     };
                                     let kind = if app.calib_session.pattern == CalibrationPattern::Boundary {
-                                        "Волна"
+                                        tr("Волна")
                                     } else {
-                                        "Кривая"
+                                        tr("Кривая")
                                     };
                                     let angle = worst_point.1.atan2(worst_point.0).to_degrees();
-                                    let text = format!(
-                                        "{kind} {}: RMS {rms:.3}, макс {maximum:.3} мм",
+                                    let text = crate::tf!("{kind} {}: RMS {rms:.3}, макс {maximum:.3} мм","{kind} {}: RMS {rms:.3}, max {maximum:.3} mm",
                                         index + 1
                                     );
                                     if ui
                                         .selectable_label(false, text)
-                                        .on_hover_text(format!(
-                                            "Худшая точка: r={:.2} мм, угол={:.1}°. ПКМ по точке — удалить.",
+                                        .on_hover_text(crate::tf!("Худшая точка: r={:.2} мм, угол={:.1}°. ПКМ по точке — удалить.","Worst point: r={:.2} mm, angle={:.1}°. Right-click a point to delete it.",
                                             worst_point.0.hypot(worst_point.1),
                                             angle
                                         ))
@@ -1083,7 +1104,7 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                 }
                                 ui.label(
                                     egui::RichText::new(
-                                        "На фото: жёлтые ≥0.05 мм, красные ≥0.15 мм; худшая точка подписана.",
+                                        tr("На фото: жёлтые ≥0.05 мм, красные ≥0.15 мм; худшая точка подписана."),
                                     )
                                     .size(10.5)
                                     .color(pal.text_muted),
@@ -1096,20 +1117,20 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                                 CalibrationPattern::Coarse => (
                                     app.calib_session.coarse_rms_mm.is_some(),
                                     CalibrationPattern::Boundary,
-                                    "Применить R_in/R_out и перейти к Boundary",
-                                    "Перенести найденные R_in/R_out в генератор мишени и вернуться к Шагу 1 для прожига Boundary",
+                                    tr("Применить R_in/R_out и перейти к Boundary"),
+                                    tr("Перенести найденные R_in/R_out в генератор мишени и вернуться к Шагу 1 для прожига Boundary"),
                                 ),
                                 CalibrationPattern::Boundary => (
                                     app.calib_session.boundary_rms_mm.is_some(),
                                     CalibrationPattern::Fine,
-                                    "Применить R_in/R_out и перейти к Fine",
-                                    "Перенести уточнённые в Boundary радиусы в генератор мишени и вернуться к Шагу 1 для прожига Fine",
+                                    tr("Применить R_in/R_out и перейти к Fine"),
+                                    tr("Перенести уточнённые в Boundary радиусы в генератор мишени и вернуться к Шагу 1 для прожига Fine"),
                                 ),
                                 CalibrationPattern::Fine => (
                                     app.calib_session.fine_rms_mm.is_some(),
                                     CalibrationPattern::Fine,
-                                    "Применить параметры для проверки Fine",
-                                    "Перенести R_in, R_out и c1..c3 в генератор мишени и вернуться к Шагу 1 для контрольного прожига Fine",
+                                    tr("Применить параметры для проверки Fine"),
+                                    tr("Перенести R_in, R_out и c1..c3 в генератор мишени и вернуться к Шагу 1 для контрольного прожига Fine"),
                                 ),
                             };
                         if can_apply_next {
@@ -1132,13 +1153,13 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                         // Unified 3-Stage RMS summary
                         ui.horizontal_wrapped(|ui| {
                             if let Some(r) = app.calib_session.coarse_rms_mm {
-                                badge(ui, &format!("Coarse {:.3} мм", r), pal.accent);
+                                badge(ui, &crate::tf!("Coarse {:.3} мм","Coarse {:.3} mm", r), pal.accent);
                             }
                             if let Some(r) = app.calib_session.boundary_rms_mm {
-                                badge(ui, &format!("Boundary {:.3} мм", r), pal.accent);
+                                badge(ui, &crate::tf!("Boundary {:.3} мм","Boundary {:.3} mm", r), pal.accent);
                             }
                             if let Some(r) = app.calib_session.fine_rms_mm {
-                                badge(ui, &format!("Fine {:.3} мм", r), pal.success);
+                                badge(ui, &crate::tf!("Fine {:.3} мм","Fine {:.3} mm", r), pal.success);
                             }
                         });
                     });
@@ -1147,8 +1168,8 @@ fn draw_step3_controls(app: &mut StudioApp, ui: &mut egui::Ui, pal: &crate::them
                     let solved_any = app.calib_session.coarse_rms_mm.is_some()
                         || app.calib_session.boundary_rms_mm.is_some()
                         || app.calib_session.fine_rms_mm.is_some();
-                    if next_step_button(ui, pal, solved_any, "Далее: Сохранить как пресет")
-                        .on_hover_text("Проверить итоговые параметры и сохранить пользовательский пресет")
+                    if next_step_button(ui, pal, solved_any, tr("Далее: Сохранить как пресет"))
+                        .on_hover_text(tr("Проверить итоговые параметры и сохранить пользовательский пресет"))
                         .clicked()
                     {
                         app.mode = WorkspaceMode::CalibrationWizard(CalibStage::SavePreset);
@@ -1161,50 +1182,55 @@ fn show_step_save_preset(
     pal: &crate::theme::ThemePalette,
 ) {
     egui::ScrollArea::vertical().show(ui, |ui| {
-        section_card(ui, pal, "4. Итоговые параметры и создание пресета", |ui| {
+        section_card(ui, pal, tr("4. Итоговые параметры и создание пресета"), |ui| {
             let p = &app.calib_params;
             ui.horizontal_wrapped(|ui| {
                 badge(ui, p.family.label(), pal.accent);
-                badge(ui, &format!("R_in={:.5} мм", p.inner_radius_mm), pal.success);
-                badge(ui, &format!("R_out={:.5} мм", p.outer_radius_mm), pal.success);
-                badge(ui, &format!("Скорость: {:.1}x", app.calib_burn_speed), pal.accent);
+                if app.settings.show_advanced {
+                    badge(ui, &crate::tf!("R_in={:.5} мм","R_in={:.5} mm", p.inner_radius_mm), pal.success);
+                    badge(ui, &crate::tf!("R_out={:.5} мм","R_out={:.5} mm", p.outer_radius_mm), pal.success);
+                    badge(ui, &crate::tf!("Скорость: {:.1}x","Speed: {:.1}x", app.calib_burn_speed), pal.accent);
+                } else {
+                    badge(ui, tr("Калибровка готова к сохранению"), pal.success);
+                }
             });
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "Bit={:.2} нм | V={:.1} мм/с | c1={:.7} | c2={:.7} | c3={:.7}",
-                    p.channel_bit_nm,
-                    p.linear_velocity_mm_s,
-                    p.pitch_linear,
-                    p.pitch_quadratic,
-                    p.pitch_cubic
-                ))
-                .monospace()
-                .size(12.0),
-            );
+            if app.settings.show_advanced {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(crate::tf!("Bit={:.2} нм | V={:.1} мм/с | c1={:.7} | c2={:.7} | c3={:.7}","Bit={:.2} nm | V={:.1} mm/s | c1={:.7} | c2={:.7} | c3={:.7}",
+                        p.channel_bit_nm,
+                        p.linear_velocity_mm_s,
+                        p.pitch_linear,
+                        p.pitch_quadratic,
+                        p.pitch_cubic
+                    ))
+                    .monospace()
+                    .size(12.0),
+                );
+            }
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.label("Название пресета:");
+                ui.label(tr("Название пресета:"));
                 ui.add(egui::TextEdit::singleline(&mut app.new_preset_name).desired_width(280.0));
             });
             ui.horizontal(|ui| {
-                ui.label("Заметка / марка диска:");
+                ui.label(tr("Заметка / марка диска:"));
                 ui.add(egui::TextEdit::singleline(&mut app.new_preset_desc).desired_width(280.0));
             });
 
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                if icon_button(ui, AppIcon::Save, "Сохранить пресет")
-                    .on_hover_text("Сохранить пресет и калиброванную скорость в user_presets.json")
+                if icon_button(ui, AppIcon::Save, tr("Сохранить пресет"))
+                    .on_hover_text(tr("Сохранить пресет и калиброванную скорость в user_presets.json"))
                     .clicked()
                 {
                     app.save_calibration_as_preset();
                 }
             });
             ui.add_space(6.0);
-            if next_step_button(ui, pal, true, "Сохранить и создать проект с этим пресетом")
-                .on_hover_text("Сохранить пресет и сразу перейти к дизайну диска")
+            if next_step_button(ui, pal, true, tr("Сохранить и создать проект с этим пресетом"))
+                .on_hover_text(tr("Сохранить пресет и сразу перейти к дизайну диска"))
                 .clicked()
             {
                 if let Some(id) = app.save_calibration_as_preset() {

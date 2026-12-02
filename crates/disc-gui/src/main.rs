@@ -2,6 +2,7 @@ mod app;
 mod canvas;
 mod dialogs;
 mod icons;
+mod i18n;
 mod theme;
 mod views;
 
@@ -12,8 +13,9 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("disc-image-studio")
-        .with_title(format!(
+        .with_title(crate::tf!(
             "DiscImageStudio Rust {} — LabelFlash / DiscT@2 & Калибровка",
+            "DiscImageStudio Rust {} — LabelFlash / DiscT@2 & Calibration",
             env!("CARGO_PKG_VERSION")
         ))
         .with_inner_size([1240.0, 780.0])

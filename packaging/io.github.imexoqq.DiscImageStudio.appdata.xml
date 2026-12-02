@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.imexoqq.DiscImageStudio</id>
+  <name>DiscImageStudio</name>
+  <summary>Design, calibrate, and write artwork on optical discs</summary>
+  <summary xml:lang="ru">Создание, калибровка и запись изображений на оптические диски</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <url type="homepage">https://github.com/IMEXOQQ/DiscImageStudioLinuxRust</url>
+  <description>
+    <p>DiscImageStudio is a Rust application for multilayer optical-disc artwork, Coarse/Boundary/Fine calibration, image generation, and disc writing on Linux.</p>
+    <p xml:lang="ru">DiscImageStudio — приложение на Rust для многослойного дизайна изображений, калибровки Coarse/Boundary/Fine, генерации образов и записи оптических дисков в Linux.</p>
+  </description>
+  <launchable type="desktop-id">io.github.imexoqq.DiscImageStudio.desktop</launchable>
+  <developer id="io.github.imexoqq">
+    <name>IMEXOQQ</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.1" date="2026-12-02"/>
+  </releases>
+</component>
