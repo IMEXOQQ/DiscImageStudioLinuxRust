@@ -1,52 +1,54 @@
-# Руководство по калибровке диска
+[Русская версия](Calibration-Guide.ru.md)
 
-Калибровка нужна для того, чтобы рисунок точно попадал в физические границы вашего диска (`R_in`, `R_out`), не закручивался спиралью и не смещался по углу. По итогам калибровки создаётся **пользовательский пресет**, который затем используется в проектах.
+# Disc calibration guide
 
-Мастер калибровки запускается с Главного экрана («Создать и откалибровать новый пресет») или из окна «📋 Пресеты».
+Calibration makes the artwork fit the physical boundaries of your disc (`R_in`, `R_out`) without unwanted spiral curvature or angular displacement. The result is a **user preset** that can be reused in projects.
 
----
-
-## Шаг 1 — «1. Мишень» (генерация и прожиг шаблона)
-Выберите семейство диска (`CD`, `DVD`, `Blu-ray`) и один из трёх калибровочных паттернов:
-
-1. **`Coarse` (Грубая калибровка)**: 3 широкие концентрические полосы (`B1..B6`). Определяет грубые границы внутренней и внешней зоны записи `R_in` и `R_out`.
-2. **`Boundary` (Волновая граница)**: синусоидальная волна на половине/по всей области диска. Позволяет по изгибу S-волны точно определить угловой поворот (`θ₀`) и уточнить `R_in / R_out`.
-3. **`Fine` (Точный крест)**: 4 перекрещивающихся луча под номинальными углами `0°`, `90°`, `180°`, `270°`. При малейшем отличии реального шага дорожки от расчётного эти лучи **изгибаются в спирали**. По кривизне лучей вычисляются нелинейные коэффициенты шага дорожки **`c1, c2, c3` (`pitch_linear`, `pitch_quadratic`, `pitch_cubic`)** и точный `R_in`.
-
-Сгенерируйте `.iso`/`.wav` мишени кнопкой **`Сгенерировать образ мишени`** и запишите его на тестовую болванку (сразу на этом же экране).
+Start the calibration wizard from the Home screen or the Presets window.
 
 ---
 
-## Шаг 2 — «2. Перспектива» (масштаб и наклон фото)
-1. Сфотографируйте прожжённый диск сверху (желательно при косом свете, чтобы линии рисунка чётко контрастировали) и загрузите фото.
-2. Укажите физический размер болванки: **`120 мм (R=60)`** или **`80 мм (R=40)`** *(отверстие фиксировано: `R = 7.5 мм`)*.
-3. Нажмите **`✨ Авто 6+6 точек`** или расставьте точки вручную:
-   - в режиме **`OuterRim`** — 3–8 точек строго по внешнему краю диска;
-   - в режиме **`CenterHole`** — 3–8 точек по краю внутреннего центрального отверстия.
-   - *Управление на холсте*: ЛКМ — поставить/передвинуть точку, ПКМ — удалить точку, колесо мыши — зум к курсору.
-4. Нажмите **`Выровнять перспективу и перейти к разметке →`**: решатель `rectify_disc_photo` вычислит 7-DOF проективную гомографию и переведёт изображение в ровные миллиметровые координаты с центром в `(0, 0)`.
+## Step 1 — Target (generate and burn the pattern)
+Select the disc family (`CD`, `DVD`, `Blu-ray`) and one of three calibration patterns:
+
+1. **`Coarse`**: three wide concentric bands (`B1..B6`). Determines approximate inner and outer writing radii `R_in` and `R_out`.
+2. **`Boundary`**: a sinusoidal wave across the disc area. The S-curve allows precise measurement of angular rotation (`θ₀`) and refinement of `R_in / R_out`.
+3. **`Fine`**: four cross arms at nominal angles `0°`, `90°`, `180°`, and `270°`, plus concentric rings. Even a small difference between actual and nominal track pitch bends these arms **into spirals**. Arm curvature determines the nonlinear track-pitch coefficients **`c1, c2, c3` (`pitch_linear`, `pitch_quadratic`, `pitch_cubic`)** and the precise radii.
+
+Click **Generate target image** to create the `.iso`/`.wav`, then write it to a test disc on the same screen.
 
 ---
 
-## Шаг 3 — «3. Разметка» (по типу мишени)
-Для каждой мишени интерфейс переключает инструмент разметки:
-
-- **Если выбран `Coarse`**:
-  - Включите галочку «Держать точки B1..B6 на луче» и кликами отметьте 6 краёв 3 видимых полос вдоль одного радиуса от центра к краю (минимум 4 точки).
-  - Нажмите **`⚡ Вычислить калибровку`** → обновятся `R_in` и `R_out`.
-
-- **Если выбран `Boundary`**:
-  - Добавляйте сегменты (`+ Сегмент`) и ставьте плотную цепочку точек вдоль видимой границы S-образной волны (особенно в местах резкого перехода — важно, чтобы точки шли достаточно часто вдоль кривой).
-  - Нажмите **`⚡ Вычислить калибровку`** → алгоритм выполнит фазовое сканирование и оптимизацию Левенберга–Марквардта (`fit_boundary_curves`), обновит `R_in`, `R_out`, поворот и отрисует оранжевые расчётные кривые для проверки совпадения.
-
-- **Если выбран `Fine`**:
-  - Выбирайте по очереди `Луч 0°`, `Луч 90°`, `Луч 180°`, `Луч 270°` (ориентируйтесь по 4 ветвям креста на выровненном фото) и ставьте точки вдоль реальной (обычно изогнутой в спираль) линии каждого видимого луча от центра к внешнему краю.
-  - При необходимости включите галочку **«Кубический шаг (c1..c3)»**.
-  - Нажмите **`⚡ Вычислить калибровку`** → `fit_fine_cross_curves` откалибрует `R_in`, `R_out` и коэффициенты `c1, c2, c3`.
-
-> Вы можете переключаться между `Coarse` / `Boundary` / `Fine` на одном выровненном фото, постепенно уточняя параметры без повторного выравнивания перспективы.
+## Step 2 — Perspective (photo scale and tilt)
+1. Photograph the burned disc from above, preferably with side lighting so the pattern lines have strong contrast, and load the photo.
+2. Select the physical disc size: **`120 mm (R=60)`** or **`80 mm (R=40)`** *(the center hole is fixed at `R = 7.5 mm`)*.
+3. Use automatic outline detection or place points manually:
+   - **`OuterRim`** — place 3–8 points exactly on the outer disc edge;
+   - **`CenterHole`** — place 3–8 points on the inner center-hole edge.
+   - *Canvas controls*: left-click to add or drag a point, right-click to delete it, and use the mouse wheel to zoom toward the cursor.
+4. Click **Straighten perspective and continue to tracing**: `rectify_disc_photo` computes a 7-DOF projective homography and converts the image into flat millimetre coordinates centered at `(0, 0)`.
 
 ---
 
-## Шаг 4 — «4. Пресет»
-Проверьте итоговые параметры (`R_in`, `R_out`, `c1..c3`), введите название пресета (и заметку, например марку диска) и нажмите **`💾 Сохранить пресет`** или **`🚀 Сохранить и создать проект с этим пресетом →`**.
+## Step 3 — Trace (pattern-specific tools)
+The tracing tool changes according to the selected target:
+
+- **For `Coarse`**:
+  - Enable **Keep B1..B6 points on the ray** and mark all six edges of the three visible bands along one radius from the center to the outer edge (at least four points are required).
+  - Click **Calculate calibration** to update `R_in` and `R_out`.
+
+- **For `Boundary`**:
+  - Add segments and place a dense chain of points along the visible S-shaped boundary. Frequent points are especially important around sharp transitions.
+  - Click **Calculate calibration**. The algorithm performs phase scanning and Levenberg–Marquardt optimization (`fit_boundary_curves`), updates `R_in`, `R_out`, and rotation, then draws orange calculated curves for comparison.
+
+- **For `Fine`**:
+  - Select each cross arm in turn and place points along its real, usually spiral-curved line from the center to the outer edge.
+  - If necessary, enable **Cubic pitch (c1..c3)** in Advanced mode.
+  - Click **Calculate calibration**. The solver updates `R_in`, `R_out`, and coefficients `c1, c2, c3`.
+
+> You can switch between `Coarse`, `Boundary`, and `Fine` on the same rectified photo, refining parameters without repeating perspective correction.
+
+---
+
+## Step 4 — Preset
+Review the final parameters (`R_in`, `R_out`, `c1..c3`), enter a preset name and an optional note such as the disc brand, then click **Save preset** or **Save and create a project with this preset**.

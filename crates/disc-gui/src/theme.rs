@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use disc_burn::{BurnTool, SpeedPolicy};
 
+use crate::i18n::tr;
+use crate::i18n::Language;
 use crate::icons::{paint_icon, AppIcon};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -37,7 +39,7 @@ impl ThemePreset {
 
     pub fn label_ru(self) -> &'static str {
         match self {
-            ThemePreset::SystemAuto => "Системная (KDE / GTK)",
+            ThemePreset::SystemAuto => tr("Системная (KDE / GTK)"),
             ThemePreset::BreezeDark => "KDE Breeze Dark",
             ThemePreset::BreezeLight => "KDE Breeze Light",
             ThemePreset::AdwaitaDark => "GNOME Adwaita Dark",
@@ -78,9 +80,11 @@ mod burn_tool_serde {
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemePreset,
+    pub language: Language,
     pub show_guides: bool,
     pub show_transform_box: bool,
     pub show_loupe: bool,
+    pub show_advanced: bool,
     pub auto_eject: bool,
     pub burn_fifo_mb: u32,
     pub speed_policy: SpeedPolicy,
@@ -95,14 +99,16 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemePreset::SystemAuto,
+            language: Language::system(),
             show_guides: true,
             show_transform_box: true,
             show_loupe: true,
+            show_advanced: false,
             auto_eject: false,
             burn_fifo_mb: 32,
             speed_policy: SpeedPolicy::OptimalForArt,
-            left_panel_width: 268.0,
-            right_panel_width: 300.0,
+            left_panel_width: 292.0,
+            right_panel_width: 312.0,
             calib_left_width: 335.0,
             default_burn_tool: BurnTool::Auto,
         }
@@ -466,6 +472,18 @@ pub fn apply_theme(ctx: &egui::Context, preset: ThemePreset) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(7.0, 6.0);
     style.spacing.button_padding = egui::vec2(9.0, 5.0);
+    style.spacing.interact_size.y = 25.0;
+    for (text_style, size) in [
+        (egui::TextStyle::Body, 15.0),
+        (egui::TextStyle::Button, 14.5),
+        (egui::TextStyle::Small, 12.0),
+        (egui::TextStyle::Heading, 20.0),
+    ] {
+        style.text_styles.insert(text_style, egui::FontId::proportional(size));
+    }
+    style
+        .text_styles
+        .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.0));
     ctx.set_style(style);
 }
 
@@ -726,5 +744,25 @@ mod tests {
         assert!(dark.is_dark);
         assert!(!light.is_dark);
         assert_ne!(dark.bg_main, light.bg_main);
+    }
+
+    #[test]
+    fn test_advanced_settings_default_off_and_survive_roundtrip() {
+        let mut settings = AppSettings::default();
+        assert!(!settings.show_advanced);
+        settings.show_advanced = true;
+        settings.language = Language::English;
+        let encoded = serde_json::to_string(&settings).unwrap();
+        let restored = serde_json::from_str::<AppSettings>(&encoded).unwrap();
+        assert!(restored.show_advanced);
+        assert_eq!(restored.language, Language::English);
+
+        let mut legacy: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let object = legacy.as_object_mut().unwrap();
+        object.remove("show_advanced");
+        object.remove("language");
+        let legacy = serde_json::from_value::<AppSettings>(legacy).unwrap();
+        assert!(!legacy.show_advanced);
+        assert_eq!(legacy.language, Language::system());
     }
 }

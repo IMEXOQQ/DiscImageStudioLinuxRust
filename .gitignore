@@ -35,10 +35,13 @@
 !images/*.png
 !images/*.jpg
 
-# Agent / assistant service files & session handoff notes
+# Agent / assistant service files, roadmap & session handoff notes
 /.agents/
 /AGENTS.md
+/ROADMAP.md
+/ROADMAP.ru.md
 /SESSION_HANDOFF.md
+/SESSION_HANDOFF.ru.md
 
 # Editor / OS clutter
 .vscode/

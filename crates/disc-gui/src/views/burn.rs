@@ -3,6 +3,7 @@ use eframe::egui;
 use disc_burn::{build_burn_command, BurnTool, PhysicalProbeMode, SpeedPolicy};
 use disc_core::DiscFamily;
 
+use crate::i18n::tr;
 use crate::app::{ActiveJob, StudioApp};
 use crate::dialogs::pick_burn_file;
 use crate::icons::{icon_button, paint_icon, AppIcon};
@@ -19,12 +20,12 @@ pub fn show_embedded(
     with_scroll: bool,
 ) {
     let pal = app.palette();
+    let advanced = app.settings.show_advanced;
     let mut render_inner = |ui: &mut egui::Ui| {
-        // 1. Optical Drive & Media State + Preflight 1-Click Fixes
-        section_card(ui, &pal, "1. Оптический привод и предполётный чеклист", |ui| {
+        section_card(ui, &pal, tr("1. Привод и проверка диска"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 if app.drives.is_empty() {
-                    ui.label(egui::RichText::new("Приводы не найдены").color(pal.warning));
+                    ui.label(egui::RichText::new(tr("Приводы не найдены")).color(pal.warning));
                 } else {
                     let cur_name = app
                         .drives
@@ -48,7 +49,7 @@ pub fn show_embedded(
                             }
                         })
                         .response
-                        .on_hover_text("Выбор целевого CD/DVD/BD-привода");
+                        .on_hover_text(tr("Выбор целевого CD/DVD/BD-привода"));
                     if refresh_needed {
                         app.refresh_drives();
                     }
@@ -56,30 +57,31 @@ pub fn show_embedded(
 
                 if ui
                     .add_enabled(app.active_job.is_none(), |ui: &mut egui::Ui| {
-                        icon_button(ui, AppIcon::Refresh, "Обновить")
+                        icon_button(ui, AppIcon::Refresh, tr("Обновить"))
                     })
-                    .on_hover_text("Проверить состояние привода и вставленного диска")
+                    .on_hover_text(tr("Проверить состояние привода и вставленного диска"))
                     .clicked()
                 {
                     app.refresh_drives();
                 }
 
-                if ui
-                    .add_enabled(app.active_job.is_none(), |ui: &mut egui::Ui| {
-                        icon_button(ui, AppIcon::Close, "Стоп мотор")
-                    })
-                    .on_hover_text("Принудительно остановить шпиндель привода (CDROMSTOP) без открытия лотка")
-                    .clicked()
+                if advanced
+                    && ui
+                        .add_enabled(app.active_job.is_none(), |ui: &mut egui::Ui| {
+                            icon_button(ui, AppIcon::Close, tr("Остановить привод"))
+                        })
+                        .on_hover_text(tr("Принудительно остановить шпиндель привода без открытия лотка"))
+                        .clicked()
                 {
                     app.stop_selected_drive_spindle();
                 }
 
                 if let Some(d) = app.drives.get(app.selected_drive_idx) {
                     if let Some(ref mnt) = d.mounted_at {
-                        badge(ui, &format!("Смонтирован: {}", mnt), pal.danger);
+                        badge(ui, &crate::tf!("Смонтирован: {}","Mounted: {}", mnt), pal.danger);
                         if ui
-                            .button("Отмонтировать")
-                            .on_hover_text("Освободить устройство перед записью (umount)")
+                            .button(tr("Отмонтировать"))
+                            .on_hover_text(tr("Освободить устройство перед записью"))
                             .clicked()
                         {
                             app.unmount_selected_drive();
@@ -93,32 +95,39 @@ pub fn show_embedded(
                 if m.present {
                     ui.horizontal_wrapped(|ui| {
                         badge(ui, &m.media_type, pal.accent);
-                        if let Some(ref mid) = m.media_id {
-                            badge(ui, mid, pal.success);
+                        if advanced {
+                            if let Some(ref mid) = m.media_id {
+                                badge(ui, mid, pal.success);
+                            }
                         }
                         if m.is_rewritable {
-                            badge(ui, "RW/RE", pal.warning);
+                            badge(ui, tr("Перезаписываемый"), pal.warning);
                         }
                         if let Some(ref bg) = m.bg_format_status {
-                            let col = if bg.eq_ignore_ascii_case("suspended") {
-                                pal.danger
-                            } else {
-                                pal.success
-                            };
-                            badge(ui, &format!("BG Format: {}", bg), col);
+                            let suspended = bg.eq_ignore_ascii_case("suspended");
+                            if advanced {
+                                badge(
+                                    ui,
+                                    &format!("BG Format: {}", bg),
+                                    if suspended { pal.danger } else { pal.success },
+                                );
+                            } else if suspended {
+                                badge(ui, tr("Требуется подготовка RW"), pal.danger);
+                            }
                         }
-                        ui.label(format!(
-                            "{} • {:.2} ГБ",
+                        ui.label(crate::tf!("{} • {:.2} ГБ","{} • {:.2} GB",
                             m.disc_status,
                             m.capacity_bytes as f64 / 1e9
                         ));
                     });
                 } else {
-                    ui.label(egui::RichText::new("В приводе нет диска (доступен Dry-Run).").color(pal.text_muted));
+                    ui.label(
+                        egui::RichText::new(tr("В приводе нет диска. Можно проверить запись без лазера."))
+                            .color(pal.text_muted),
+                    );
                 }
             }
 
-            // Preflight Checklist with 1-Click Fixes!
             ui.add_space(6.0);
             let is_mounted = app
                 .drives
@@ -144,68 +153,51 @@ pub fn show_embedded(
                 .map(|m| m.capacity_bytes == 0 || img_len <= m.capacity_bytes)
                 .unwrap_or(true);
 
-            preflight_row(ui, &pal, !is_mounted, "Диск не смонтирован системой", |ui| {
-                if is_mounted && ui.button("Исправить: Отмонтировать").clicked() {
+            preflight_row(ui, &pal, !is_mounted, tr("Диск не смонтирован системой"), |ui| {
+                if is_mounted && ui.button(tr("Отмонтировать")).clicked() {
                     app.unmount_selected_drive();
                 }
             });
             if is_rw {
-                preflight_row(
-                    ui,
-                    &pal,
-                    !bg_suspended,
-                    "Фоновое форматирование RW (нет BG Format: suspended)",
-                    |ui| {
-                        let busy = app.active_job.is_some();
-                        if bg_suspended
-                            && ui
-                                .add_enabled(!busy, |ui: &mut egui::Ui| {
-                                    icon_button(ui, AppIcon::Format, "Исправить: Быстрый de-icing")
-                                })
-                                .clicked()
-                        {
-                            app.start_format_rw(false);
-                        }
-                    },
-                );
-            }
-            preflight_row(ui, &pal, img_exists && cap_ok, "Файл образа готов и помещается на носитель", |_| {});
-
-            if is_rw {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
+                preflight_row(ui, &pal, !bg_suspended, tr("Диск RW подготовлен к записи"), |ui| {
                     let busy = app.active_job.is_some();
-                    if ui
-                        .add_enabled(!busy, |ui: &mut egui::Ui| {
-                            icon_button(ui, AppIcon::Format, "Быстрое форматирование RW (de-icing)")
-                        })
-                        .on_hover_text("Завершить фоновую разметку RW перед записью (убирает ошибку 5 и @0.2x)")
-                        .clicked()
+                    if bg_suspended
+                        && ui
+                            .add_enabled(!busy, |ui: &mut egui::Ui| {
+                                icon_button(ui, AppIcon::Format, tr("Подготовить RW"))
+                            })
+                            .on_hover_text(tr("Завершить подготовку диска, чтобы запись не замедлялась"))
+                            .clicked()
                     {
                         app.start_format_rw(false);
                     }
-                    if ui
-                        .add_enabled(!busy, |ui: &mut egui::Ui| {
-                            icon_button(ui, AppIcon::Disc, "Полное форматирование RW (-force=full)")
-                        })
-                        .on_hover_text("Полная перезапись разметки RW при изношенных секторах")
-                        .clicked()
-                    {
-                        app.start_format_rw(true);
-                    }
                 });
+            }
+            preflight_row(ui, &pal, img_exists && cap_ok, tr("Образ готов и помещается на диск"), |_| {});
+
+            if is_rw && advanced {
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(app.active_job.is_none(), |ui: &mut egui::Ui| {
+                        icon_button(ui, AppIcon::Disc, tr("Полное форматирование RW"))
+                    })
+                    .on_hover_text(tr("Полностью перезаписать разметку RW; все данные на диске будут удалены"))
+                    .clicked()
+                {
+                    app.start_format_rw(true);
+                }
             }
         });
 
         ui.add_space(8.0);
 
         // 2. Image, Speed Policy, Fractional Speeds, FIFO & Speed Calibration Benchmark
-        section_card(ui, &pal, "2. Образ, скорость и утилита записи", |ui| {
+        section_card(ui, &pal, tr("2. Образ и скорость записи"), |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Образ:");
-                let _ = file_chip(ui, &pal, &app.burn_file_path, "Файл не выбран");
-                if icon_button(ui, AppIcon::FolderOpen, "Выбрать (.iso / .cue / .wav)...")
-                    .on_hover_text("Указать файл образа или аудио-трека для прожига")
+                ui.label(tr("Образ:"));
+                let _ = file_chip(ui, &pal, &app.burn_file_path, tr("Файл не выбран"));
+                if icon_button(ui, AppIcon::FolderOpen, tr("Выбрать (.iso / .cue / .wav)..."))
+                    .on_hover_text(tr("Указать файл образа или аудио-трека для записи"))
                     .clicked()
                 {
                     if let Some(p) = pick_burn_file() {
@@ -215,7 +207,7 @@ pub fn show_embedded(
                 if img_exists_size(&app.burn_file_path) > 0 {
                     badge(
                         ui,
-                        &format!("{:.2} ГБ", img_exists_size(&app.burn_file_path) as f64 / 1e9),
+                        &crate::tf!("{:.2} ГБ","{:.2} GB", img_exists_size(&app.burn_file_path) as f64 / 1e9),
                         pal.success,
                     );
                 }
@@ -223,198 +215,266 @@ pub fn show_embedded(
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label("Режим скорости:");
+                ui.label(tr("Скорость:"));
+                let selected_speed = if advanced {
+                    advanced_speed_label(app.burn_speed_policy)
+                } else {
+                    basic_speed_label(app.burn_speed_policy)
+                };
                 egui::ComboBox::from_id_salt("burn_speed_policy_combo")
-                    .selected_text(app.burn_speed_policy.label_ru())
+                    .selected_text(selected_speed)
                     .width(240.0)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut app.burn_speed_policy,
                             SpeedPolicy::OptimalForArt,
-                            "Авто (оптим. ~4x-8x для рисунка)",
+                            tr("Авто (рекомендуется для рисунка)"),
                         );
                         ui.selectable_value(
                             &mut app.burn_speed_policy,
                             SpeedPolicy::Fastest,
-                            "Авто (максимальная)",
+                            tr("Быстро"),
                         );
                         ui.selectable_value(
                             &mut app.burn_speed_policy,
                             SpeedPolicy::Minimum,
-                            "Авто (минимальная)",
+                            tr("Медленно"),
                         );
-                        ui.selectable_value(
-                            &mut app.burn_speed_policy,
-                            SpeedPolicy::DriveNativeNoFlag,
-                            "Без флага -speed= (обход 0.7x)",
-                        );
+                        if advanced {
+                            ui.selectable_value(
+                                &mut app.burn_speed_policy,
+                                SpeedPolicy::DriveNativeNoFlag,
+                                tr("Без флага -speed= (режим привода)"),
+                            );
 
-                        let mut presets_spd: Vec<f64> = app
-                            .media_info
-                            .as_ref()
-                            .filter(|m| !m.supported_speeds_f64.is_empty())
-                            .map(|m| m.supported_speeds_f64.clone())
-                            .unwrap_or_else(|| vec![1.0, 2.0, 2.4, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0]);
-                        for frac in [2.4, 3.0, 4.0, 8.0] {
-                            if !presets_spd.iter().any(|&v| (v - frac).abs() < 0.05) {
-                                presets_spd.push(frac);
+                            let mut presets_spd: Vec<f64> = app
+                                .media_info
+                                .as_ref()
+                                .filter(|m| !m.supported_speeds_f64.is_empty())
+                                .map(|m| m.supported_speeds_f64.clone())
+                                .unwrap_or_else(|| {
+                                    vec![1.0, 2.0, 2.4, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0]
+                                });
+                            for frac in [2.4, 3.0, 4.0, 8.0] {
+                                if !presets_spd.iter().any(|&v| (v - frac).abs() < 0.05) {
+                                    presets_spd.push(frac);
+                                }
                             }
-                        }
-                        presets_spd.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                        for s in presets_spd {
-                            let label = if (s - s.round()).abs() > 0.05 {
-                                format!("{:.1}x", s)
-                            } else {
-                                format!("{:.0}x", s)
-                            };
-                            if ui
-                                .selectable_value(&mut app.burn_speed_policy, SpeedPolicy::Custom(s), label)
-                                .clicked()
-                            {
-                                app.burn_custom_speed = s;
-                                app.calib_burn_speed = s;
+                            presets_spd.sort_by(|a, b| {
+                                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            for speed in presets_spd {
+                                let label = if (speed - speed.round()).abs() > 0.05 {
+                                    format!("{:.1}x", speed)
+                                } else {
+                                    format!("{:.0}x", speed)
+                                };
+                                if ui
+                                    .selectable_value(
+                                        &mut app.burn_speed_policy,
+                                        SpeedPolicy::Custom(speed),
+                                        label,
+                                    )
+                                    .clicked()
+                                {
+                                    app.burn_custom_speed = speed;
+                                    app.calib_burn_speed = speed;
+                                }
                             }
+                            ui.separator();
                         }
-                        ui.separator();
-                        let cur_manual = app.burn_custom_speed;
+                        let manual = app.burn_custom_speed;
                         ui.selectable_value(
                             &mut app.burn_speed_policy,
-                            SpeedPolicy::Exact(cur_manual),
-                            format!("Точная вручную ({:.1}x)", cur_manual),
+                            SpeedPolicy::Exact(manual),
+                            crate::tf!("Точная вручную ({:.1}x)","Exact manual ({:.1}x)", manual),
                         );
                     })
                     .response
-                    .on_hover_text("Если привод на Linux падает до 0.7x при -speed=N, выберите «Без флага -speed=» или введите точную скорость вручную справа");
+                    .on_hover_text(if advanced {
+                        tr("Автоматический режим, скорость из списка диска или точное ручное значение")
+                    } else {
+                        tr("Авто обычно даёт лучший баланс качества и времени записи")
+                    });
 
-                ui.label("Вручную:");
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut app.burn_custom_speed)
-                            .speed(0.1)
-                            .range(0.1..=52.0)
-                            .fixed_decimals(1)
-                            .suffix("x"),
+                if advanced
+                    || matches!(
+                        app.burn_speed_policy,
+                        SpeedPolicy::Custom(_) | SpeedPolicy::Exact(_)
                     )
-                    .on_hover_text("Ввести любую точную скорость от 0.1x (например 0.7x, 2.4x, 3.0x) без подгонки к списку диска")
-                    .changed()
                 {
-                    app.burn_speed_policy = SpeedPolicy::Exact(app.burn_custom_speed);
-                    app.calib_burn_speed = app.burn_custom_speed;
+                    ui.label(tr("Вручную:"));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut app.burn_custom_speed)
+                                .speed(0.1)
+                                .range(0.1..=52.0)
+                                .fixed_decimals(1)
+                                .suffix("x"),
+                        )
+                        .on_hover_text(tr("Точная скорость от 0.1x"))
+                        .changed()
+                    {
+                        app.burn_speed_policy = SpeedPolicy::Exact(app.burn_custom_speed);
+                        app.calib_burn_speed = app.burn_custom_speed;
+                    }
                 }
-
-                ui.label("Утилита:");
-                egui::ComboBox::from_id_salt("burn_tool_combo")
-                    .selected_text(app.burn_tool.label_ru())
-                    .show_ui(ui, |ui| {
-                        for t in BurnTool::ALL {
-                            ui.selectable_value(&mut app.burn_tool, t, t.label_ru());
-                        }
-                    })
-                    .response
-                    .on_hover_text("growisofs, cdrskin (часто быстрее/стабильнее на RW) или xorriso");
-
-                ui.label("Буфер FIFO:");
-                egui::ComboBox::from_id_salt("burn_fifo_combo")
-                    .selected_text(format!("{} МиБ", app.burn_fifo_mb))
-                    .show_ui(ui, |ui| {
-                        for mb in [32u32, 64, 128] {
-                            ui.selectable_value(&mut app.burn_fifo_mb, mb, format!("{} МиБ", mb));
-                        }
-                    })
-                    .response
-                    .on_hover_text("Размер буфера FIFO (fs=...m) для cdrskin/xorriso");
             });
+
+            if advanced {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("Утилита:"));
+                    egui::ComboBox::from_id_salt("burn_tool_combo")
+                        .selected_text(tr(app.burn_tool.label_ru()))
+                        .show_ui(ui, |ui| {
+                            for tool in BurnTool::ALL {
+                                ui.selectable_value(&mut app.burn_tool, tool, tr(tool.label_ru()));
+                            }
+                        })
+                        .response
+                        .on_hover_text(tr("Ручной выбор backend для диагностики привода"));
+
+                    ui.label(tr("Буфер FIFO:"));
+                    egui::ComboBox::from_id_salt("burn_fifo_combo")
+                        .selected_text(crate::tf!("{} МиБ","{} MiB", app.burn_fifo_mb))
+                        .show_ui(ui, |ui| {
+                            for mb in [32u32, 64, 128] {
+                                ui.selectable_value(&mut app.burn_fifo_mb, mb, crate::tf!("{} МиБ","{} MiB", mb));
+                            }
+                        });
+                });
+            }
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut app.allow_rw_overwrite, "Перезапись RW (-tty)")
-                    .on_hover_text("Передаёт -use-the-force-luke=tty для перезаписи RW без ошибки 252");
-                ui.checkbox(&mut app.force_dvd_compat, "-dvd-compat")
-                    .on_hover_text("Принудительная финализация совместимости DVD (для DVD+RW обычно выкл.)");
-                ui.checkbox(&mut app.auto_eject, "Извлечь диск (eject)")
-                    .on_hover_text("Открыть лоток привода по завершении записи");
-                ui.checkbox(&mut app.dry_run, "Dry-Run (симуляция)")
-                    .on_hover_text("Пробный прогон без включения лазера");
+                if advanced {
+                    ui.checkbox(&mut app.allow_rw_overwrite, tr("Разрешить перезапись RW (-tty)"))
+                        .on_hover_text(tr("Передаёт -use-the-force-luke=tty для перезаписи непустого RW"));
+                    ui.checkbox(&mut app.force_dvd_compat, "-dvd-compat")
+                        .on_hover_text(tr("Принудительная финализация совместимости DVD"));
+                }
+                ui.checkbox(&mut app.auto_eject, tr("Извлечь диск после записи"))
+                    .on_hover_text(tr("Открыть лоток привода по завершении записи"));
+                ui.checkbox(&mut app.dry_run, tr("Проверка без записи"))
+                    .on_hover_text(tr("Пробный прогон без включения лазера"));
             });
 
-            let spec = build_burn_command(
-                Path::new(if app.burn_file_path.is_empty() {
-                    "image.iso"
-                } else {
-                    &app.burn_file_path
-                }),
-                &app.current_burn_options(target_family),
-                app.media_info.as_ref(),
-            );
-            ui.label(
-                egui::RichText::new(format!("{} {}", spec.program, spec.args.join(" ")))
-                    .monospace()
-                    .size(11.0)
-                    .color(pal.text_muted),
-            );
+            if advanced {
+                let spec = build_burn_command(
+                    Path::new(if app.burn_file_path.is_empty() {
+                        "image.iso"
+                    } else {
+                        &app.burn_file_path
+                    }),
+                    &app.current_burn_options(target_family),
+                    app.media_info.as_ref(),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{} {}", spec.program, spec.args.join(" ")))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.text_muted),
+                );
+            }
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                if icon_button(ui, AppIcon::Search, "Проверить команды")
-                    .on_hover_text("Быстро сравнить сгенерированные команды growisofs, без -speed=, cdrskin и xorriso")
+                if ui
+                    .add_enabled(app.active_job.is_none(), |ui: &mut egui::Ui| {
+                        icon_button(ui, AppIcon::Sparkles, tr("Подобрать автоматически"))
+                    })
+                    .on_hover_text(tr("Выбрать совместимые настройки без записи на диск и сохранить их в пресет"))
                     .clicked()
+                {
+                    let _ = app.auto_select_burn_configuration(target_family);
+                }
+                if icon_button(ui, AppIcon::Save, tr("Сохранить настройки"))
+                    .on_hover_text(tr("Сохранить текущие настройки записи в активный пресет"))
+                    .clicked()
+                {
+                    let _ = app.save_burn_hints_to_current_preset();
+                }
+                if advanced
+                    && icon_button(ui, AppIcon::Search, tr("Сравнить команды"))
+                        .on_hover_text(tr("Сравнить сгенерированные команды backend без записи"))
+                        .clicked()
                 {
                     app.run_speed_backend_benchmark(target_family);
                 }
-                if icon_button(ui, AppIcon::Save, "Сохранить скорость/бэкенд в пресет")
-                    .on_hover_text("Запомнить выбранную скорость, утилиту и FIFO-буфер для активного пресета")
-                    .clicked()
-                {
-                    app.save_burn_hints_to_current_preset();
-                }
             });
 
+            let bg_suspended = app
+                .media_info
+                .as_ref()
+                .and_then(|media| media.bg_format_status.as_deref())
+                .map(|status| status.eq_ignore_ascii_case("suspended"))
+                .unwrap_or(false);
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Физический тест:");
-                egui::ComboBox::from_id_salt("burn_phys_probe_mode")
-                    .selected_text(app.probe_mode.label_ru())
-                    .show_ui(ui, |ui| {
-                        for m in PhysicalProbeMode::ALL {
-                            ui.selectable_value(&mut app.probe_mode, m, m.label_ru());
-                        }
-                    })
-                    .response
-                    .on_hover_text("«Симуляция (-dummy)» безопасна для диска (лазер выкл.); «Тест чтения» замеряет чтение с привода; «Живой тест на RW» проверяет реальный прожиг ~24 МБ на RW");
+            if bg_suspended {
+                ui.label(
+                    egui::RichText::new(
+                        tr("Сначала нажмите «Подготовить RW» выше — это обычно устраняет очень медленную запись."),
+                    )
+                    .size(11.5)
+                    .color(pal.warning),
+                );
+            } else if app.bench_results.iter().any(|entry| entry.recommended) {
+                ui.label(
+                    egui::RichText::new(
+                        tr("Подходящая конфигурация выбрана. Если запись всё равно идёт медленно, повторите автоподбор после её завершения."),
+                    )
+                    .size(11.5)
+                    .color(pal.success),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        tr("Режим «Авто» выбирает умеренную скорость для качества изображения. При проблемах нажмите «Подобрать автоматически»."),
+                    )
+                    .size(11.5)
+                    .color(pal.text_muted),
+                );
+            }
 
-                if ui
-                    .add_enabled(app.active_job.is_none(), |ui: &mut egui::Ui| {
-                        icon_button(ui, AppIcon::Speed, "Проверить скорость физически")
-                    })
-                    .on_hover_text("Запустить реальный замер пропускной способности на приводе (можно прервать в любой момент с остановкой мотора)")
-                    .clicked()
-                {
-                    app.start_physical_speed_probe(target_family);
-                }
-            });
-
-            if !app.bench_results.is_empty() {
+            if advanced {
                 ui.add_space(4.0);
-                for (bi, entry) in app.bench_results.clone().iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("Физический тест:"));
+                    egui::ComboBox::from_id_salt("burn_phys_probe_mode")
+                        .selected_text(tr(app.probe_mode.label_ru()))
+                        .show_ui(ui, |ui| {
+                            for mode in PhysicalProbeMode::ALL {
+                                ui.selectable_value(&mut app.probe_mode, mode, tr(mode.label_ru()));
+                            }
+                        })
+                        .response
+                        .on_hover_text(tr("Симуляция и чтение не изменяют диск; живой тест записывает небольшой фрагмент на RW"));
+
+                    if ui
+                        .add_enabled(app.active_job.is_none(), |ui: &mut egui::Ui| {
+                            icon_button(ui, AppIcon::Speed, tr("Проверить скорость"))
+                        })
+                        .on_hover_text(tr("Измерить скорость и автоматически применить рекомендованную конфигурацию"))
+                        .clicked()
+                    {
+                        app.start_physical_speed_probe(target_family);
+                    }
+                });
+
+                for (index, entry) in app.bench_results.clone().iter().enumerate() {
                     ui.horizontal_wrapped(|ui| {
                         if entry.recommended {
-                            badge(ui, "Рекомендуется", pal.success);
+                            badge(ui, tr("Рекомендуется"), pal.success);
                         }
                         ui.label(egui::RichText::new(&entry.label).strong().size(11.5));
                         ui.label(egui::RichText::new(&entry.status).size(11.5).color(pal.text_muted));
                         if ui
-                            .push_id(bi, |ui| ui.small_button("Применить"))
+                            .push_id(index, |ui| ui.small_button(tr("Применить")))
                             .inner
-                            .on_hover_text("Выбрать этот бэкенд и параметры скорости")
+                            .on_hover_text(tr("Выбрать этот backend и параметры скорости"))
                             .clicked()
                         {
-                            app.burn_tool = entry.tool;
-                            app.burn_speed_policy = entry.speed_policy;
-                            app.burn_fifo_mb = entry.fifo_mb;
-                            if let SpeedPolicy::Custom(s) | SpeedPolicy::Exact(s) = entry.speed_policy {
-                                app.burn_custom_speed = s;
-                                app.calib_burn_speed = s;
-                            }
+                            app.apply_burn_benchmark_entry(entry);
                         }
                     });
                 }
@@ -423,89 +483,133 @@ pub fn show_embedded(
 
         ui.add_space(8.0);
 
-        // 3. Burn Trigger, Real-time Telemetry & Log
-        section_card(ui, &pal, "3. Прожиг и живой журнал телеметрии", |ui| {
-            if let Some(ref rep) = app.speed_analysis {
-                let col = if rep.throttled { pal.danger } else { pal.success };
-                badge(ui, &rep.diagnosis, col);
-                if rep.throttled
-                    && icon_button(ui, AppIcon::Sparkles, "Применить рекомендованный бэкенд")
-                        .clicked()
-                {
-                    app.burn_tool = rep.recommended_tool;
-                    app.burn_speed_policy = rep.recommended_policy;
-                    app.burn_fifo_mb = 64;
-                    if let SpeedPolicy::Custom(s) | SpeedPolicy::Exact(s) = rep.recommended_policy {
-                        app.burn_custom_speed = s;
-                        app.calib_burn_speed = s;
+        section_card(
+            ui,
+            &pal,
+            if advanced {
+                tr("3. Запись и технический журнал")
+            } else {
+                tr("3. Запись на диск")
+            },
+            |ui| {
+                if let Some(report) = app.speed_analysis.clone() {
+                    if advanced {
+                        let diagnosis = localized_speed_diagnosis(&report);
+                        badge(
+                            ui,
+                            &diagnosis,
+                            if report.throttled { pal.danger } else { pal.success },
+                        );
+                    } else {
+                        badge(
+                            ui,
+                            if report.throttled {
+                                tr("Скорость ниже ожидаемой")
+                            } else {
+                                tr("Скорость записи стабильна")
+                            },
+                            if report.throttled { pal.warning } else { pal.success },
+                        );
                     }
+                    if report.throttled
+                        && icon_button(ui, AppIcon::Sparkles, tr("Исправить автоматически"))
+                            .on_hover_text(tr("Применить рекомендованные настройки и сохранить их в пресет"))
+                            .clicked()
+                    {
+                        let _ = app.auto_select_burn_configuration(target_family);
+                    }
+                    ui.add_space(4.0);
                 }
-                ui.add_space(4.0);
-            }
 
-            ui.checkbox(&mut app.confirm_burn, "Подтверждаю физическую запись на выбранный диск")
-                .on_hover_text("Активирует кнопку запуска прожига");
-            let can_start = app.active_job.is_none()
-                && app.confirm_burn
-                && !app.burn_file_path.trim().is_empty();
-
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(can_start, |ui: &mut egui::Ui| {
-                        next_step_button(ui, &pal, can_start, "Начать запись на диск")
-                    })
-                    .on_hover_text("Запустить процесс записи на оптический привод")
-                    .clicked()
-                {
-                    app.start_burn(target_family);
+                if !app.dry_run {
+                    ui.checkbox(&mut app.confirm_burn, tr("Подтверждаю запись на выбранный диск"))
+                        .on_hover_text(tr("Активирует кнопку физической записи"));
                 }
-                if matches!(
-                    app.active_job,
-                    Some(ActiveJob::Burning | ActiveJob::Formatting | ActiveJob::SpeedProbe)
-                ) && icon_button(ui, AppIcon::Close, "Прервать (стоп мотор)")
-                    .on_hover_text("Корректно прервать задачу (SIGINT/SIGTERM) и остановить шпиндель привода")
-                    .clicked()
-                {
-                    app.cancel_active_job();
-                }
-            });
+                let can_start = app.active_job.is_none()
+                    && (app.dry_run || app.confirm_burn)
+                    && !app.burn_file_path.trim().is_empty();
+                let start_label = if app.dry_run {
+                    tr("Начать проверку без записи")
+                } else {
+                    tr("Начать запись на диск")
+                };
 
-            ui.add_space(6.0);
-            ui.add(
-                egui::ProgressBar::new((app.burn_percent as f32 / 100.0).clamp(0.0, 1.0))
-                    .show_percentage()
-                    .animate(matches!(
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(can_start, |ui: &mut egui::Ui| {
+                            next_step_button(ui, &pal, can_start, start_label)
+                        })
+                        .on_hover_text(if app.dry_run {
+                            tr("Проверить процесс без включения лазера")
+                        } else {
+                            tr("Записать образ на выбранный оптический диск")
+                        })
+                        .clicked()
+                    {
+                        app.start_burn(target_family);
+                    }
+                    if matches!(
                         app.active_job,
                         Some(ActiveJob::Burning | ActiveJob::Formatting | ActiveJob::SpeedProbe)
-                    )),
-            );
-
-            ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(pal.bg_log)
-                .stroke(egui::Stroke::new(1.0_f32, pal.border))
-                .corner_radius(6.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.set_min_height(150.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(240.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            let text = if app.burn_logs.is_empty() {
-                                "Лог процесса записи...".to_string()
-                            } else {
-                                app.burn_logs.join("\n")
-                            };
-                            ui.add(
-                                egui::TextEdit::multiline(&mut text.as_str())
-                                    .font(egui::TextStyle::Monospace)
-                                    .text_color(pal.text_primary)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
+                    ) && icon_button(ui, AppIcon::Close, tr("Прервать"))
+                        .on_hover_text(tr("Остановить текущую операцию и привод"))
+                        .clicked()
+                    {
+                        app.cancel_active_job();
+                    }
                 });
-        });
+
+                ui.add_space(6.0);
+                ui.add(
+                    egui::ProgressBar::new((app.burn_percent as f32 / 100.0).clamp(0.0, 1.0))
+                        .show_percentage()
+                        .animate(matches!(
+                            app.active_job,
+                            Some(ActiveJob::Burning | ActiveJob::Formatting | ActiveJob::SpeedProbe)
+                        )),
+                );
+
+                ui.add_space(6.0);
+                if advanced {
+                    egui::Frame::new()
+                        .fill(pal.bg_log)
+                        .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(6.0)
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.set_min_height(150.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(240.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    let text = if app.burn_logs.is_empty() {
+                                        tr("Журнал процесса записи...").to_string()
+                                    } else {
+                                        app.burn_logs.join("\n")
+                                    };
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut text.as_str())
+                                            .font(egui::TextStyle::Monospace)
+                                            .text_color(pal.text_primary)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                        });
+                } else {
+                    ui.label(
+                        egui::RichText::new(if app.active_job.is_some() {
+                            tr("Операция выполняется. Не извлекайте диск до её завершения.")
+                        } else if app.dry_run {
+                            tr("Лазер останется выключенным, данные на диске не изменятся.")
+                        } else {
+                            tr("После завершения записи появится уведомление.")
+                        })
+                        .size(11.5)
+                        .color(pal.text_muted),
+                    );
+                }
+            },
+        );
     };
 
     if with_scroll {
@@ -514,6 +618,48 @@ pub fn show_embedded(
             .show(ui, |ui| render_inner(ui));
     } else {
         render_inner(ui);
+    }
+}
+
+fn localized_speed_diagnosis(report: &disc_burn::SpeedAnalysisReport) -> String {
+    if crate::i18n::language() != crate::i18n::Language::English {
+        return report.diagnosis.clone();
+    }
+    if report.throttled {
+        format!(
+            "Speed is lower than expected: median {:.2}x, peak {:.2}x. Choose automatically to try another configuration.",
+            report.median_speed_x, report.max_speed_x
+        )
+    } else {
+        format!(
+            "Write speed is stable: median {:.2}x, peak {:.2}x.",
+            report.median_speed_x, report.max_speed_x
+        )
+    }
+}
+
+fn advanced_speed_label(policy: SpeedPolicy) -> String {
+    match policy {
+        SpeedPolicy::OptimalForArt => tr("Авто (оптим. ~4x-8x для рисунка)").into(),
+        SpeedPolicy::Fastest => tr("Авто (максимальная)").into(),
+        SpeedPolicy::Minimum => tr("Авто (минимальная)").into(),
+        SpeedPolicy::Custom(speed) => format!("{:.1}x", speed),
+        SpeedPolicy::Exact(speed) => {
+            crate::tf!("Точная {:.1}x (без округления)", "Exact {:.1}x (no rounding)", speed)
+        }
+        SpeedPolicy::DriveNativeNoFlag => tr("Без флага -speed= (нативная привода)").into(),
+    }
+}
+
+fn basic_speed_label(policy: SpeedPolicy) -> String {
+    match policy {
+        SpeedPolicy::OptimalForArt => tr("Авто (рекомендуется)").into(),
+        SpeedPolicy::Fastest => tr("Быстро").into(),
+        SpeedPolicy::Minimum => tr("Медленно").into(),
+        SpeedPolicy::Custom(speed) | SpeedPolicy::Exact(speed) => {
+            crate::tf!("Точная вручную ({:.1}x)","Exact manual ({:.1}x)", speed)
+        }
+        SpeedPolicy::DriveNativeNoFlag => tr("Авто (режим привода)").into(),
     }
 }
 

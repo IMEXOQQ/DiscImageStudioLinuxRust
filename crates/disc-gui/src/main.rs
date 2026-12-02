@@ -2,17 +2,19 @@ mod app;
 mod canvas;
 mod dialogs;
 mod icons;
+mod i18n;
 mod theme;
 mod views;
 
 use eframe::egui;
+use i18n::tr;
 
 fn main() -> eframe::Result<()> {
     let _log_path = disc_core::logging::init_logger("disc-image-studio", None);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("disc-image-studio")
-        .with_title("DiscImageStudio Rust — LabelFlash / DiscT@2 & Калибровка")
+        .with_title(tr("DiscImageStudio Rust — LabelFlash / DiscT@2 & Калибровка"))
         .with_inner_size([1240.0, 780.0])
         .with_min_inner_size([640.0, 520.0]);
 

@@ -8,6 +8,7 @@ use eframe::egui::{
     TextureHandle, Vec2,
 };
 
+use crate::i18n::tr;
 use crate::theme::ThemePalette;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -198,7 +199,7 @@ pub fn draw_multilayer_design_canvas(
         painter.text(
             disc_center - Vec2::new(0.0, hub_hole_px + 22.0),
             egui::Align2::CENTER_CENTER,
-            "Добавьте слой (PNG с альфа-фоном или JPG)",
+            tr("Добавьте слой (PNG с альфа-фоном или JPG)"),
             egui::FontId::proportional(14.0),
             pal.text_muted,
         );
@@ -477,8 +478,7 @@ pub fn draw_multilayer_design_canvas(
         painter.text(
             rect.left_top() + Vec2::new(10.0, 8.0),
             egui::Align2::LEFT_TOP,
-            format!(
-                "{} • {:.2}× • {:.1}° • ({:+.1}, {:+.1}) мм",
+            crate::tf!("{} • {:.2}× • {:.1}° • ({:+.1}, {:+.1}) мм","{} • {:.2}× • {:.1}° • ({:+.1}, {:+.1}) mm",
                 active_layer.name, tr.scale, tr.rotation_deg, tr.offset_x_mm, tr.offset_y_mm
             ),
             egui::FontId::proportional(11.5),
@@ -492,7 +492,7 @@ pub fn draw_multilayer_design_canvas(
     painter.text(
         rect.left_bottom() + Vec2::new(10.0, -7.0),
         egui::Align2::LEFT_BOTTOM,
-        "Перетаск: сдвиг • Углы: масштаб • Верхний маркер: поворот (Shift 15°) • Колёсико: зум",
+        tr("Перетаск: сдвиг • Углы: масштаб • Верхний маркер: поворот (Shift 15°) • Колёсико: зум"),
         egui::FontId::proportional(11.0),
         pal.text_muted,
     );
@@ -543,8 +543,8 @@ pub enum PhotoContourKind {
 impl PhotoContourKind {
     pub fn label_ru(self) -> &'static str {
         match self {
-            PhotoContourKind::OuterRim => "Внешний край диска",
-            PhotoContourKind::CenterHole => "Центральное отверстие",
+            PhotoContourKind::OuterRim => tr("Внешний край диска"),
+            PhotoContourKind::CenterHole => tr("Центральное отверстие"),
         }
     }
 
@@ -605,7 +605,7 @@ pub fn draw_photo_contour_canvas(
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Загрузите фото или скан диска",
+            tr("Загрузите фото или скан диска"),
             egui::FontId::proportional(14.0),
             pal.text_muted,
         );
@@ -800,7 +800,7 @@ pub fn draw_photo_contour_canvas(
     painter.text(
         rect.left_bottom() + Vec2::new(10.0, -7.0),
         egui::Align2::LEFT_BOTTOM,
-        "Перетащите точки O1..O6 на внешний край и H1..H6 на отверстие • Колёсико: зум к курсору",
+        tr("Перетащите точки O1..O6 на внешний край и H1..H6 на отверстие • Колёсико: зум к курсору"),
         egui::FontId::proportional(11.0),
         pal.text_muted,
     );
@@ -865,7 +865,7 @@ pub fn draw_rectified_calibration_canvas(
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Выполните Шаг 2: Выровнять перспективу фото",
+            tr("Выполните Шаг 2: Выровнять перспективу фото"),
             egui::FontId::proportional(14.0),
             pal.text_muted,
         );
@@ -1067,7 +1067,7 @@ pub fn draw_rectified_calibration_canvas(
             painter.text(
                 rect.left_bottom() + Vec2::new(10.0, -7.0),
                 egui::Align2::LEFT_BOTTOM,
-                "Режим Coarse: клик ставит границу выбранного края B1..B6 по лучу • ЛКМ по точке: двигать • ПКМ: удалить",
+                tr("Режим Coarse: клик ставит границу выбранного края B1..B6 по лучу • ЛКМ по точке: двигать • ПКМ: удалить"),
                 egui::FontId::proportional(11.0),
                 pal.text_muted,
             );
@@ -1332,7 +1332,7 @@ fn draw_curve_trace_tool(
         painter.text(
             scr + Vec2::new(10.0, -10.0),
             egui::Align2::LEFT_BOTTOM,
-            format!("{error:.2} мм"),
+            crate::tf!("{error:.2} мм","{error:.2} mm"),
             egui::FontId::proportional(13.0),
             Color32::from_rgb(255, 90, 90),
         );
@@ -1404,9 +1404,9 @@ fn draw_curve_trace_tool(
     }
 
     let hint = if is_fine {
-        "Режим Fine: прокликайте лучи креста (кольца и лучи можно найти Авто-разметкой) • ЛКМ: двигать • ПКМ: удалить"
+        tr("Режим Fine: прокликайте лучи креста (кольца и лучи можно найти Авто-разметкой) • ЛКМ: двигать • ПКМ: удалить")
     } else {
-        "Режим Boundary: прокликайте S-кривую чёрно-белой границы (добавляйте сегменты при разрывах) • Оранжевая — расчётная кривая"
+        tr("Режим Boundary: прокликайте S-кривую чёрно-белой границы (добавляйте сегменты при разрывах) • Оранжевая — расчётная кривая")
     };
     painter.text(
         rect.left_bottom() + Vec2::new(10.0, -7.0),

@@ -1,44 +1,47 @@
-# Многослойный дизайн (PNG/JPG) и Пре-рендер
+[Русская версия](Design-Layers.ru.md)
 
-Редактор дизайна объединяет быстрый **GPU-холст редактирования** (цветное отображение слоёв) и **асинхронный пре-рендер прожига**, пересчитывающий дизеринг и тоновую кривую в фоне без торможения интерфейса.
+# Multilayer design (PNG/JPG) and burn preview
+
+The design editor combines a fast **GPU editing canvas** (color layer display) with an **asynchronous burn preview** that recalculates dithering and the tone curve in the background without blocking the interface.
 
 ---
 
-## Работа со слоями
-- Нажмите **`+ Добавить PNG/JPG`** в левой панели «Слои изображений».
-- Поддерживается **многослойность** и **прозрачный фон PNG (альфа-канал)**: верхние слои прозрачными участками просвечивают на нижние слои и белую основу диска.
-- Порядок и видимость:
-  - `👁 / —` — показать или скрыть слой (скрытый слой не попадёт в пре-рендер и в образ);
-  - `↑ / ↓` — переместить слой выше или ниже в стеке;
-  - `✕` — удалить слой;
-  - клик по слою в списке или на самом холсте делает его активным и включает рамку трансформации.
+## Working with layers
+- Click **Add PNG/JPG** in the image-layer panel on the left.
+- **Multiple layers** and **PNG transparency (alpha channel)** are supported: transparent areas of upper layers reveal lower layers and the white disc background.
+- Ordering and visibility:
+  - Eye icon — show or hide a layer; hidden layers are excluded from the preview and generated image;
+  - `↑ / ↓` — move a layer up or down in the stack;
+  - Delete icon — remove a layer;
+  - Clicking a layer in the list or on the canvas makes it active and displays its transform frame.
 
-## Трансформация слоя (стиль Photoshop)
-При включённой опции **«Рамка трансформации»**:
-- **Перетаскивание внутри рамки** — сдвиг `offset_x_mm / offset_y_mm`.
-- **Угловые и боковые маркеры** — масштабирование (`scale`).
-- **Верхняя ручка вращения** — поворот (`rotation_deg`).
-- **Колесо мыши** — масштабирование холста **к позиции курсора**, сдвиг рабочей области — средней/правой кнопкой или панорамированием (в зависимости от режима холста).
+## Layer transformation (Photoshop-style)
+With the transform frame enabled:
+- **Drag inside the frame** — change `offset_x_mm / offset_y_mm`.
+- **Corner and side handles** — scale the layer (`scale`).
+- **Top rotation handle** — rotate the layer (`rotation_deg`).
+- **Mouse wheel** — zoom the canvas **toward the cursor position**.
+- Long layer names are shortened visually to avoid overlapping the action buttons; the full path remains available in the tooltip.
 
-## Индивидуальные и общие (мастер) настройки тона и шума
-В отличие от ранней версии, настройки разделены на два уровня (`composite_layers_at` в `crates/disc-core/src/params.rs`):
+## Per-layer and master tone/noise controls
+Controls are split into two levels (`composite_layers_at` in `crates/disc-core/src/params.rs`):
 
-1. **Параметры активного слоя** *(левая колонка)*:
-   - `Непрозрачность (opacity)` — `0.00..1.00`;
-   - `Яркость` и `Контраст` конкретного слоя;
-   - `Свой дизеринг/шум слоя` — опциональное переопределение алгоритма и силы шума (если выключено, слой использует общий алгоритм и силу шума мастера);
-   - `Инверсия`, `Пропорции` и сброс трансформации.
+1. **Active-layer settings** *(left column)*:
+   - `Opacity` — `0.00..1.00`;
+   - Layer-specific `Brightness` and `Contrast`;
+   - `Custom layer dithering/noise` — optional algorithm and noise-strength override in Advanced mode; otherwise, the layer uses master settings;
+   - `Invert`, `Keep aspect`, and transform reset.
 
-2. **Общий тон и дизеринг (Мастер)** *(правая колонка под пре-рендером)*:
-   - **Алгоритм дизеринга**: выбор алгоритма распределения ошибки/шума (Blue Noise, Floyd–Steinberg, Jarvis, Atkinson, Bayer и др. из `DitherAlgorithm::ALL`);
-   - **Сила шума (`dither_strength`)**: `0.0` даёт чистые пороги без зернистости, значения `0.25..0.60` дают мягкие полутона;
-   - **Мастер-яркость**, **Мастер-контраст**, **sRGB гамма**;
-   - Спецфлаги: `Инверсия отражения BD` (Blu-ray), `CD CIRC интерливинг` и `.cue` (CD).
+2. **Master tone and dithering** *(right column below the preview)*:
+   - **Dithering algorithm**: choose the error/noise distribution algorithm from `DitherAlgorithm::ALL`;
+   - **Noise strength (`dither_strength`)**: `0.0` produces clean thresholds without grain, while `0.25..0.60` produces smooth midtones;
+   - **Master brightness**, **Master contrast**, and **sRGB gamma**;
+   - Special flags: `Invert BD reflectivity` (Blu-ray), `CD CIRC interleaving`, and `.cue` creation (CD).
 
-> При наведении на пре-рендер при включённой галочке в настройках открывается **3× лупа**, позволяющая проверить зерно дизеринга до прожига.
+> With the magnifier enabled in Settings, hovering over the burn preview opens a **3× loupe** for inspecting dither grain before writing.
 
-## Гибридный диск (данные + рисунок)
-Для **DVD** и **Blu-ray** в левой панели доступна карточка **«Гибридный диск»**:
-- Нажмите `📁` и выберите папку с файлами (документы, фото, видео).
-- Укажите метку тома (`volume_label`) и при необходимости включите **«Файлы по внешнему краю»**.
-- При генерации ISO (`generate_dvd_layers_iso` / `generate_bluray_layers_iso`) файлы упаковываются в файловую систему `ISO9660 + Joliet`, а свободные сектора заполняются вашим рисунком.
+## Hybrid disc (data + artwork)
+For **DVD** and **Blu-ray**, the left panel includes a **Hybrid disc** card:
+- Click the folder icon and choose a folder containing documents, photos, videos, or other files.
+- Set the volume label (`volume_label`) and optionally enable **Files on outer ring**.
+- During ISO generation (`generate_dvd_layers_iso` / `generate_bluray_layers_iso`), files are packed into an `ISO9660 + Joliet` filesystem and the remaining sectors are filled with your artwork.
