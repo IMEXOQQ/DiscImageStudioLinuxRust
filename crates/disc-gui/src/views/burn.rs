@@ -352,6 +352,8 @@ pub fn show_embedded(
                         .on_hover_text(tr("Передаёт -use-the-force-luke=tty для перезаписи непустого RW"));
                     ui.checkbox(&mut app.force_dvd_compat, "-dvd-compat")
                         .on_hover_text(tr("Принудительная финализация совместимости DVD"));
+                    ui.checkbox(&mut app.cdrskin_verbose, tr("Подробный вывод cdrskin (-v)"))
+                        .on_hover_text(tr("Добавить флаг -v только в команду cdrskin"));
                 }
                 ui.checkbox(&mut app.auto_eject, tr("Извлечь диск после записи"))
                     .on_hover_text(tr("Открыть лоток привода по завершении записи"));
@@ -487,7 +489,7 @@ pub fn show_embedded(
             ui,
             &pal,
             if advanced {
-                tr("3. Запись и технический журнал")
+                tr("3. Запись и логи")
             } else {
                 tr("3. Запись на диск")
             },

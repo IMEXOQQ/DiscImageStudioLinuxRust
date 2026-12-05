@@ -94,6 +94,7 @@ pub struct BurnOptions {
     pub allow_rewritable_overwrite: bool,
     /// Pass -dvd-compat only when appropriate (automatically skipped for DVD+RW unless forced)
     pub force_dvd_compat: bool,
+    pub cdrskin_verbose: bool,
     pub eject_after: bool,
     pub dry_run: bool,
 }
@@ -109,6 +110,7 @@ impl Default for BurnOptions {
             fifo_mb: 32,
             allow_rewritable_overwrite: false,
             force_dvd_compat: false,
+            cdrskin_verbose: false,
             eject_after: false,
             dry_run: false,
         }
@@ -196,6 +198,13 @@ pub fn parse_burn_telemetry_line(line: &str) -> Option<BurnTelemetrySample> {
         rbu_pct,
         ubu_pct,
     })
+}
+
+pub fn burn_percent_from_telemetry_line(line: &str, last_percent: u32) -> u32 {
+    parse_burn_telemetry_line(line)
+        .and_then(|sample| sample.percent)
+        .map(|percent| last_percent.max((percent.clamp(0.0, 99.0)) as u32))
+        .unwrap_or(last_percent)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -342,6 +351,7 @@ pub fn benchmark_burn_backends(
             fifo_mb,
             allow_rewritable_overwrite: allow_rw_overwrite,
             force_dvd_compat: false,
+            cdrskin_verbose: false,
             eject_after: false,
             dry_run: true,
         };
@@ -566,6 +576,7 @@ pub fn build_probe_command_spec(
         fifo_mb,
         allow_rewritable_overwrite: allow_rw,
         force_dvd_compat: false,
+        cdrskin_verbose: false,
         eject_after: false,
         dry_run: false,
     };
@@ -1236,6 +1247,9 @@ pub fn build_burn_command(
         }
         BurnTool::Cdrskin => {
             let mut args = vec![format!("dev={}", options.device)];
+            if options.cdrskin_verbose {
+                args.push("-v".into());
+            }
             if let Some(spd) = effective_speed {
                 args.push(format!("speed={}", format_speed_value(spd)));
             }
@@ -1761,9 +1775,6 @@ impl BurnExecutor {
         let mut t_out = Some(spawn_line_reader(stdout, tx.clone()));
         let mut t_err = Some(spawn_line_reader(stderr, tx));
 
-        let re_pct = Regex::new(r"(\d+(?:\.\d+)?)\s*%").unwrap();
-        let re_cdr = Regex::new(r"(\d+)\s+of\s+(\d+)\s+MB").unwrap();
-
         let mut last_pct = 0u32;
         let mut saw_closing = false;
         let mut logs = Vec::new();
@@ -1792,17 +1803,7 @@ impl BurnExecutor {
 
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(line) => {
-                    if let Some(caps) = re_pct.captures(&line) {
-                        if let Ok(v) = caps[1].parse::<f64>() {
-                            last_pct = v.clamp(0.0, 100.0) as u32;
-                        }
-                    } else if let Some(caps) = re_cdr.captures(&line) {
-                        if let (Ok(c), Ok(t)) = (caps[1].parse::<f64>(), caps[2].parse::<f64>()) {
-                            if t > 0.0 {
-                                last_pct = ((c / t) * 100.0).clamp(0.0, 99.0) as u32;
-                            }
-                        }
-                    }
+                    last_pct = burn_percent_from_telemetry_line(&line, last_pct);
                     let low = line.to_ascii_lowercase();
                     if low.contains("flushing cache")
                         || low.contains("closing track")

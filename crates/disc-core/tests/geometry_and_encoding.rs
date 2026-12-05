@@ -367,6 +367,30 @@ fn test_multilayer_alpha_transparency_and_per_layer_tone() {
 }
 
 #[test]
+fn test_image_transform_flip_axes() {
+    use disc_core::params::sample_image_rgba_color_transformed;
+    use disc_core::ImageTransform;
+
+    let rgba = [255u8, 0, 0, 255, 0, 255, 0, 255];
+    let mut transform = ImageTransform {
+        keep_aspect: false,
+        ..Default::default()
+    };
+    let left = sample_image_rgba_color_transformed(&rgba, 2, 1, -58.0, 0.0, 58.0, &transform);
+    assert_eq!(left, [255, 0, 0, 255]);
+    let right = sample_image_rgba_color_transformed(&rgba, 2, 1, 58.0, 0.0, 58.0, &transform);
+    assert_eq!(right, [0, 255, 0, 255]);
+
+    transform.flip_x = true;
+    let flipped = sample_image_rgba_color_transformed(&rgba, 2, 1, -58.0, 0.0, 58.0, &transform);
+    assert_eq!(flipped, right);
+
+    transform.flip_y = true;
+    let flipped_both = sample_image_rgba_color_transformed(&rgba, 2, 1, 58.0, 0.0, 58.0, &transform);
+    assert_eq!(flipped_both, left);
+}
+
+#[test]
 fn test_dither_algorithms_brightness_contrast_and_preview() {
     use disc_core::preview::{render_design_preview, DesignViewMode};
     use disc_core::DitherAlgorithm;

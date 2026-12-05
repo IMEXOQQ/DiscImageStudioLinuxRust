@@ -29,7 +29,7 @@ The `disc-burn` module automatically checks mount state and RW media, then build
 1. **Auto mode** selects a moderate speed of approximately `4x–8x`, or the nearest supported value, to balance quality and time. Basic mode also provides **Fast**, **Slow**, and **Exact manual**.
 2. **Automatic selection:** **Choose automatically** compares compatible configurations without writing to the disc, applies the recommended one, and saves it to the preset. Running it again after a slow write uses the detected slowdown.
 3. **RW state (`de-icing`)**: background formatting on a partially formatted `DVD+RW` can reduce speed to `< 1x`. Preparing the RW disc before writing or using record-once **`DVD-R` / `DVD+R`** media avoids this limitation.
-4. **Manual diagnostics:** Advanced mode can compare backends, run a physical measurement, and select **`cdrskin`** or **`xorriso`** instead of **`growisofs`**. A live write test runs only after an explicit user action.
+4. **Manual diagnostics:** Advanced mode can compare backends, run a physical measurement, select **`cdrskin`** or **`xorriso`** instead of **`growisofs`**, and enable verbose `cdrskin` output with `-v`. A live write test runs only after an explicit user action. The progress bar uses actual bytes written; FIFO and drive-buffer percentages are shown only as logs.
 
 ---
 

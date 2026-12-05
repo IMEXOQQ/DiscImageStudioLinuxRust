@@ -30,10 +30,23 @@ enum TransformDragMode {
     },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DesignCanvasState {
     drag: Option<TransformDragMode>,
     pub is_interacting: bool,
+    pub zoom: f32,
+    pub pan: Vec2,
+}
+
+impl Default for DesignCanvasState {
+    fn default() -> Self {
+        Self {
+            drag: None,
+            is_interacting: false,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+        }
+    }
 }
 
 pub struct LayerDrawItem<'a> {
@@ -138,8 +151,8 @@ pub fn draw_multilayer_design_canvas(
 
     let view_outer_mm = if outer_radius_mm <= 42.0 { 40.0 } else { 60.0 };
     let sq_side = (rect.width().min(rect.height()) - 28.0).max(160.0);
-    let disc_center = rect.center();
-    let px_per_mm = sq_side / (2.0 * view_outer_mm as f32);
+    let disc_center = rect.center() + state.pan;
+    let px_per_mm = sq_side / (2.0 * view_outer_mm as f32) * state.zoom.clamp(0.2, 8.0);
 
     let disc_outer_px = (view_outer_mm as f32) * px_per_mm;
     let hub_hole_px = 7.5_f32 * px_per_mm;
@@ -172,11 +185,15 @@ pub fn draw_multilayer_design_canvas(
         }
         if let Some(texture) = item.tex {
             let mut mesh = Mesh::with_texture(texture.id());
+            let left = if item.layer.transform.flip_x { 1.0 } else { 0.0 };
+            let right = if item.layer.transform.flip_x { 0.0 } else { 1.0 };
+            let top = if item.layer.transform.flip_y { 1.0 } else { 0.0 };
+            let bottom = if item.layer.transform.flip_y { 0.0 } else { 1.0 };
             let uvs = [
-                Pos2::new(0.0, 0.0),
-                Pos2::new(1.0, 0.0),
-                Pos2::new(1.0, 1.0),
-                Pos2::new(0.0, 1.0),
+                Pos2::new(left, top),
+                Pos2::new(right, top),
+                Pos2::new(right, bottom),
+                Pos2::new(left, bottom),
             ];
             let alpha = (item.layer.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             let b_factor = (1.0 + item.layer.brightness / 128.0).clamp(0.45, 1.45);
@@ -255,7 +272,28 @@ pub fn draw_multilayer_design_canvas(
     let shift_held = ui.input(|i| i.modifiers.shift);
     let alt_held = ui.input(|i| i.modifiers.alt);
 
+    if state.drag.is_none()
+        && (resp.dragged_by(PointerButton::Middle) || resp.dragged_by(PointerButton::Secondary))
+    {
+        state.pan += resp.drag_delta();
+    }
+
     if let (Some(active_layer), Some((corners, _))) = (active_layer_mut, active_quad_and_size) {
+        resp.context_menu(|ui| {
+            ui.label(egui::RichText::new(&active_layer.name).strong());
+            ui.separator();
+            if ui.button(tr("Отразить по горизонтали")).clicked() {
+                active_layer.transform.flip_x = !active_layer.transform.flip_x;
+                outcome.transform_changed = true;
+                ui.close();
+            }
+            if ui.button(tr("Отразить по вертикали")).clicked() {
+                active_layer.transform.flip_y = !active_layer.transform.flip_y;
+                outcome.transform_changed = true;
+                ui.close();
+            }
+        });
+
         let tr = &mut active_layer.transform;
         let img_center_screen = Pos2::new(
             disc_center.x + (tr.offset_x_mm as f32) * px_per_mm,
@@ -455,9 +493,16 @@ pub fn draw_multilayer_design_canvas(
                     i.smooth_scroll_delta.y = 0.0;
                     i.raw_scroll_delta.y = 0.0;
                 });
-                let factor = (1.0 + (scroll as f64) * 0.0018).clamp(0.85, 1.18);
-                tr.scale = (tr.scale * factor).clamp(0.08, 6.0);
-                outcome.transform_changed = true;
+                let factor = (1.0 + scroll * 0.0018).clamp(0.85, 1.18);
+                apply_zoom_to_cursor(
+                    &mut state.zoom,
+                    &mut state.pan,
+                    factor,
+                    sq_side / (2.0 * view_outer_mm as f32),
+                    egui::vec2(2.0 * view_outer_mm as f32, 2.0 * view_outer_mm as f32),
+                    rect.center(),
+                    pointer_pos.unwrap_or_else(|| rect.center()),
+                );
             }
         }
 
@@ -492,7 +537,7 @@ pub fn draw_multilayer_design_canvas(
     painter.text(
         rect.left_bottom() + Vec2::new(10.0, -7.0),
         egui::Align2::LEFT_BOTTOM,
-        tr("Перетаск: сдвиг • Углы: масштаб • Верхний маркер: поворот (Shift 15°) • Колёсико: зум"),
+        tr("Перетаск: сдвиг • Углы: масштаб • Верхний маркер: поворот • Колёсико: зум • ПКМ: отражение"),
         egui::FontId::proportional(11.0),
         pal.text_muted,
     );

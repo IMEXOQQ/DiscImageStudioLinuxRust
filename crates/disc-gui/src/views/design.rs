@@ -1,8 +1,8 @@
 use eframe::egui;
-use disc_core::{DiscFamily, DitherAlgorithm};
+use disc_core::{DiscFamily, DitherAlgorithm, TextLayout};
 
 use crate::i18n::tr;
-use crate::app::{DesignSubPane, ProjectStage, StudioApp, WorkspaceMode};
+use crate::app::{DesignSubPane, PaintTool, ProjectStage, StudioApp, WorkspaceMode};
 use crate::canvas::draw_multilayer_design_canvas;
 use crate::dialogs::{pick_folder, pick_image_file};
 use crate::icons::{icon_button, AppIcon};
@@ -133,6 +133,17 @@ fn show_center_editor(app: &mut StudioApp, ui: &mut egui::Ui) {
             .on_hover_text(tr("Показать маркеры масштаба и вращения вокруг активного слоя"));
         ui.checkbox(&mut app.settings.show_guides, tr("Кольца"))
             .on_hover_text(tr("Отобразить границы рабочей зоны R_in и R_out"));
+        ui.separator();
+        if ui.button("−").on_hover_text(tr("Уменьшить холст")).clicked() {
+            app.design_canvas.zoom = (app.design_canvas.zoom / 1.2).max(0.25);
+        }
+        if ui.button("+").on_hover_text(tr("Увеличить холст")).clicked() {
+            app.design_canvas.zoom = (app.design_canvas.zoom * 1.2).min(16.0);
+        }
+        if ui.button(tr("Сброс вида")).on_hover_text(tr("Вернуть масштаб и положение холста")).clicked() {
+            app.design_canvas.zoom = 1.0;
+            app.design_canvas.pan = egui::Vec2::ZERO;
+        }
     });
 
     ui.horizontal(|ui| {
@@ -167,6 +178,20 @@ fn show_center_editor(app: &mut StudioApp, ui: &mut egui::Ui) {
     }
 
     ui.add_space(4.0);
+
+    if app.paint_tool != PaintTool::Off {
+        let view_outer_mm = if app.project.parameters.outer_radius_mm <= 42.0 { 40.0 } else { 60.0 };
+        let available = ui.available_size();
+        let sq_side = (available.x.min(available.y) - 28.0).max(160.0);
+        let disc_center = ui.available_rect_before_wrap().center() + app.design_canvas.pan;
+        let px_per_mm = sq_side / (2.0 * view_outer_mm as f32) * app.design_canvas.zoom.clamp(0.2, 8.0);
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos())) {
+            let pressed = ui.input(|i| i.pointer.primary_pressed());
+            let down = ui.input(|i| i.pointer.primary_down());
+            app.handle_paint_input(pos, disc_center, px_per_mm, pressed, down);
+        }
+        return;
+    }
 
     let before_snap = app.capture_design_snapshot();
     let pointer_down = ui.input(|i| i.pointer.any_down());
@@ -208,15 +233,25 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical()
         .id_salt("design_left_layers")
         .show(ui, |ui| {
-            section_card(ui, &pal, tr("Слои изображений (PNG / JPG)"), |ui| {
-                if icon_button(ui, AppIcon::Plus, tr("Добавить PNG/JPG"))
-                    .on_hover_text(tr("Добавить слой (можно перетащить файл прямо в окно)"))
-                    .clicked()
-                {
-                    if let Some(p) = pick_image_file() {
-                        app.add_layer_from_path(&p);
+            section_card(ui, &pal, tr("Слои"), |ui| {
+                ui.menu_button(tr("Добавить слой"), |ui| {
+                    if ui.button(tr("Изображение PNG/JPG…")).clicked() {
+                        ui.close();
+                        if let Some(p) = pick_image_file() {
+                            app.add_layer_from_path(&p);
+                        }
                     }
-                }
+                    if ui
+                        .button(tr("Текст"))
+                        .on_hover_text(tr("Добавить прямой текст; позже его можно изогнуть по дуге"))
+                        .clicked()
+                    {
+                        ui.close();
+                        app.add_text_layer();
+                    }
+                })
+                .response
+                .on_hover_text(tr("Добавить слой (можно перетащить файл прямо в окно)"));
 
                 ui.add_space(4.0);
                 if app.project.layers.is_empty() {
@@ -228,59 +263,82 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                 } else {
                     let count = app.project.layers.len();
                     let mut action: Option<(usize, LayerOp)> = None;
+                    let mut drop_target: Option<(String, String)> = None;
                     for rev_i in (0..count).rev() {
                         let layer = &app.project.layers[rev_i];
                         let is_sel = app.selected_layer_id.as_deref() == Some(&layer.id);
-                        ui.horizontal(|ui| {
-                            let eye_icon = if layer.visible {
-                                AppIcon::Eye
-                            } else {
-                                AppIcon::EyeOff
-                            };
-                            if icon_button(ui, eye_icon, "")
-                                .on_hover_text(tr("Скрыть или показать слой"))
-                                .clicked()
-                            {
-                                action = Some((rev_i, LayerOp::ToggleVis));
-                            }
-                            let name_width = (ui.available_width() - 112.0).max(42.0);
-                            if ui
-                                .add_sized(
-                                    [name_width, 25.0],
-                                    egui::Button::selectable(is_sel, &layer.name).truncate(),
-                                )
-                                .on_hover_text(&layer.image_path)
-                                .clicked()
-                            {
-                                action = Some((rev_i, LayerOp::Select));
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if icon_button(ui, AppIcon::Trash, "")
-                                    .on_hover_text(tr("Удалить слой"))
-                                    .clicked()
-                                {
-                                    action = Some((rev_i, LayerOp::Remove));
-                                }
-                                if ui
-                                    .add_enabled(rev_i > 0, |ui: &mut egui::Ui| {
-                                        icon_button(ui, AppIcon::ArrowDown, "")
-                                    })
-                                    .on_hover_text(tr("Опустить ниже"))
-                                    .clicked()
-                                {
-                                    action = Some((rev_i, LayerOp::Down));
-                                }
-                                if ui
-                                    .add_enabled(rev_i + 1 < count, |ui: &mut egui::Ui| {
-                                        icon_button(ui, AppIcon::ArrowUp, "")
-                                    })
-                                    .on_hover_text(tr("Поднять выше"))
-                                    .clicked()
-                                {
-                                    action = Some((rev_i, LayerOp::Up));
-                                }
-                            });
-                        });
+                        let target_id = layer.id.clone();
+                        let row = ui.dnd_drag_source(
+                            ui.make_persistent_id(("layer_drag", &layer.id)),
+                            LayerDragPayload(layer.id.clone()),
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    let eye_icon = if layer.visible {
+                                        AppIcon::Eye
+                                    } else {
+                                        AppIcon::EyeOff
+                                    };
+                                    if icon_button(ui, eye_icon, "")
+                                        .on_hover_text(tr("Скрыть или показать слой"))
+                                        .clicked()
+                                    {
+                                        action = Some((rev_i, LayerOp::ToggleVis));
+                                    }
+                                    let name_width = (ui.available_width() - 112.0).max(42.0);
+                                    if ui
+                                        .add_sized(
+                                            [name_width, 25.0],
+                                            egui::Button::selectable(is_sel, &layer.name).truncate(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{}\n{}",
+                                            layer.image_path,
+                                            tr("Клик: выбрать • Перетаскивание: изменить порядок")
+                                        ))
+                                        .clicked()
+                                    {
+                                        action = Some((rev_i, LayerOp::Select));
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if icon_button(ui, AppIcon::Trash, "")
+                                            .on_hover_text(tr("Удалить слой"))
+                                            .clicked()
+                                        {
+                                            action = Some((rev_i, LayerOp::Remove));
+                                        }
+                                        if ui
+                                            .add_enabled(rev_i > 0, |ui: &mut egui::Ui| {
+                                                icon_button(ui, AppIcon::ArrowDown, "")
+                                            })
+                                            .on_hover_text(tr("Опустить ниже"))
+                                            .clicked()
+                                        {
+                                            action = Some((rev_i, LayerOp::Down));
+                                        }
+                                        if ui
+                                            .add_enabled(rev_i + 1 < count, |ui: &mut egui::Ui| {
+                                                icon_button(ui, AppIcon::ArrowUp, "")
+                                            })
+                                            .on_hover_text(tr("Поднять выше"))
+                                            .clicked()
+                                        {
+                                            action = Some((rev_i, LayerOp::Up));
+                                        }
+                                    });
+                                });
+                            },
+                        );
+                        if row.response.dnd_hover_payload::<LayerDragPayload>().is_some() {
+                            ui.painter().rect_stroke(
+                                row.response.rect,
+                                4.0,
+                                egui::Stroke::new(2.0_f32, pal.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if let Some(payload) = row.response.dnd_release_payload::<LayerDragPayload>() {
+                            drop_target = Some((payload.0.clone(), target_id));
+                        }
                     }
 
                     if let Some((idx, op)) = action {
@@ -298,6 +356,13 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                             LayerOp::Remove => app.remove_layer(idx),
                         }
                     }
+                    if let Some((source_id, target_id)) = drop_target {
+                        let from = app.project.layers.iter().position(|layer| layer.id == source_id);
+                        let to = app.project.layers.iter().position(|layer| layer.id == target_id);
+                        if let (Some(from), Some(to)) = (from, to) {
+                            app.move_layer_to(from, to);
+                        }
+                    }
                 }
             });
 
@@ -307,9 +372,83 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                 let pointer_down = ui.input(|i| i.pointer.any_down());
                 let mut discrete_edit = false;
                 let mut dirty = false;
+                let mut text_changed = false;
 
                 section_card(ui, &pal, tr("Активный слой"), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if icon_button(ui, AppIcon::Plus, tr("Дублировать"))
+                            .on_hover_text(tr("Создать копию активного слоя"))
+                            .clicked()
+                        {
+                            app.duplicate_selected_layer();
+                        }
+                        if ui.button(tr("Зеркало X")).on_hover_text(tr("Добавить зеркальную копию по горизонтали")).clicked() {
+                            app.mirror_selected_layer(true);
+                        }
+                        if ui.button(tr("Зеркало Y")).on_hover_text(tr("Добавить зеркальную копию по вертикали")).clicked() {
+                            app.mirror_selected_layer(false);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr("Копии по кругу:"));
+                        ui.add(egui::DragValue::new(&mut app.radial_copy_count).range(2..=32));
+                        if ui.button(tr("Создать")).on_hover_text(tr("Равномерно распределить копии по 360°")).clicked() {
+                            app.radial_copy_selected_layer(app.radial_copy_count);
+                        }
+                    });
+                    ui.add_space(4.0);
                     let layer = &mut app.project.layers[sel_idx];
+                    if let Some(style) = &mut layer.text {
+                        ui.label(egui::RichText::new(tr("Текст")).strong().size(12.0));
+                        text_changed |= ui
+                            .add(egui::TextEdit::singleline(&mut style.text).desired_width(220.0))
+                            .changed();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr("Шрифт, мм:"));
+                            text_changed |= ui
+                                .add(egui::DragValue::new(&mut style.font_size_mm).speed(0.1).range(0.5..=12.0))
+                                .changed();
+                            ui.label(tr("Интервал, мм:"));
+                            text_changed |= ui
+                                .add(egui::DragValue::new(&mut style.letter_spacing_mm).speed(0.1).range(-2.0..=5.0))
+                                .changed();
+                        });
+                        let mut arc_enabled = style.layout == TextLayout::Arc;
+                        if ui
+                            .checkbox(&mut arc_enabled, tr("По дуге"))
+                            .on_hover_text(tr("Изогнуть текст вдоль окружности диска"))
+                            .changed()
+                        {
+                            style.layout = if arc_enabled { TextLayout::Arc } else { TextLayout::Straight };
+                            text_changed = true;
+                        }
+                        if arc_enabled {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(tr("Радиус, мм:"));
+                                text_changed |= ui
+                                    .add(egui::DragValue::new(&mut style.radius_mm).speed(0.5).range(5.0..=60.0))
+                                    .changed();
+                                ui.label(tr("Центр дуги, °:"));
+                                text_changed |= ui
+                                    .add(egui::DragValue::new(&mut style.center_angle_deg).speed(1.0).range(-180.0..=180.0))
+                                    .changed();
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(tr("Длина дуги, °:"));
+                                text_changed |= ui
+                                    .add(egui::DragValue::new(&mut style.arc_span_deg).speed(5.0).range(0.0..=360.0))
+                                    .changed();
+                                text_changed |= ui
+                                    .checkbox(&mut style.clockwise, tr("По часовой"))
+                                    .changed();
+                            });
+                        }
+                        if text_changed {
+                            dirty = true;
+                            discrete_edit = true;
+                        }
+                        ui.separator();
+                    }
                     dirty |= ui
                         .add(
                             egui::Slider::new(&mut layer.opacity, 0.0..=1.0)
@@ -318,6 +457,29 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                         )
                         .on_hover_text(tr("Прозрачность слоя поверх нижних слоёв"))
                         .changed();
+
+                    ui.separator();
+                    ui.label(egui::RichText::new(tr("Рисование на слое")).strong().size(11.5));
+                    ui.horizontal_wrapped(|ui| {
+                        egui::ComboBox::from_id_salt("paint_tool")
+                            .selected_text(match app.paint_tool {
+                                PaintTool::Off => tr("Выключено"),
+                                PaintTool::Brush => tr("Кисть"),
+                                PaintTool::Eraser => tr("Ластик"),
+                                PaintTool::Line => tr("Линия"),
+                                PaintTool::Ring => tr("Кольцо"),
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut app.paint_tool, PaintTool::Off, tr("Выключено"));
+                                ui.selectable_value(&mut app.paint_tool, PaintTool::Brush, tr("Кисть"));
+                                ui.selectable_value(&mut app.paint_tool, PaintTool::Eraser, tr("Ластик"));
+                                ui.selectable_value(&mut app.paint_tool, PaintTool::Line, tr("Линия"));
+                                ui.selectable_value(&mut app.paint_tool, PaintTool::Ring, tr("Кольцо"));
+                            });
+                        ui.label(tr("Размер, мм:"));
+                        ui.add(egui::DragValue::new(&mut app.paint_radius_mm).speed(0.1).range(0.1..=10.0));
+                        ui.checkbox(&mut app.paint_dark, tr("Тёмный цвет"));
+                    });
 
                     ui.separator();
                     ui.label(egui::RichText::new(tr("Яркость и шум слоя")).strong().size(11.5));
@@ -407,6 +569,22 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                             discrete_edit = true;
                         }
                         if ui
+                            .checkbox(&mut t.flip_x, tr("Отразить X"))
+                            .on_hover_text(tr("Зеркально отразить слой по горизонтали"))
+                            .changed()
+                        {
+                            dirty = true;
+                            discrete_edit = true;
+                        }
+                        if ui
+                            .checkbox(&mut t.flip_y, tr("Отразить Y"))
+                            .on_hover_text(tr("Зеркально отразить слой по вертикали"))
+                            .changed()
+                        {
+                            dirty = true;
+                            discrete_edit = true;
+                        }
+                        if ui
                             .checkbox(&mut t.keep_aspect, tr("Пропорции"))
                             .on_hover_text(tr("Сохранять соотношение сторон"))
                             .changed()
@@ -428,6 +606,9 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                     });
                 });
 
+                if text_changed {
+                    app.refresh_text_layer(sel_idx);
+                }
                 if dirty {
                     app.commit_design_undo_gesture(pointer_down && !discrete_edit, before_layer);
                     app.mark_preview_dirty();
@@ -485,7 +666,7 @@ fn show_prerender_and_master(app: &mut StudioApp, ui: &mut egui::Ui) {
 
                 ui.add_space(6.0);
                 let avail = (ui.available_width() - 8.0).clamp(150.0, 290.0);
-                let (rect, _resp) = ui.allocate_exact_size(egui::vec2(avail, avail), egui::Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail, avail), egui::Sense::click());
                 ui.painter().rect_filled(rect, 8.0, pal.bg_log);
                 let img_rect = rect.shrink(4.0);
                 if let Some(ref tex) = app.design_tex {
@@ -495,33 +676,38 @@ fn show_prerender_and_master(app: &mut StudioApp, ui: &mut egui::Ui) {
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
                     );
-                    if app.settings.show_loupe && _resp.hovered() {
-                        if let Some(hp) = ui.input(|i| i.pointer.hover_pos()) {
-                            if img_rect.contains(hp) {
-                                let u = ((hp.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0);
-                                let v = ((hp.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0);
-                                let half_uv = 0.14_f32;
-                                let uv = egui::Rect::from_min_max(
-                                    egui::pos2((u - half_uv).max(0.0), (v - half_uv).max(0.0)),
-                                    egui::pos2((u + half_uv).min(1.0), (v + half_uv).min(1.0)),
-                                );
-                                let lsize = 104.0_f32;
-                                let lcenter = egui::pos2(
-                                    (hp.x - lsize * 0.65).max(img_rect.min.x + lsize * 0.5),
-                                    (hp.y - lsize * 0.65).max(img_rect.min.y + lsize * 0.5),
-                                );
-                                let lrect = egui::Rect::from_center_size(lcenter, egui::vec2(lsize, lsize));
-                                ui.painter().rect_filled(lrect, 6.0, pal.bg_log);
-                                ui.painter().image(tex.id(), lrect.shrink(2.0), uv, egui::Color32::WHITE);
-                                ui.painter().rect_stroke(
-                                    lrect,
-                                    6.0,
-                                    egui::Stroke::new(1.5_f32, pal.accent),
-                                    egui::StrokeKind::Outside,
-                                );
-                            }
-                        }
+                    if app.settings.show_loupe {
+                        resp.clone().on_hover_ui_at_pointer(|ui| {
+                            let screen = ui.ctx().content_rect();
+                            let side = 440.0_f32
+                                .min(screen.width() - 40.0)
+                                .min(screen.height() - 70.0)
+                                .max(160.0);
+                            let (hover_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(side, side),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().image(
+                                tex.id(),
+                                hover_rect,
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                egui::Color32::WHITE,
+                            );
+                            ui.label(tr("Клик по пре-рендеру — открыть в отдельном окне"));
+                        });
                     }
+                }
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn);
+                    ui.painter().rect_stroke(
+                        rect,
+                        8.0,
+                        egui::Stroke::new(1.5_f32, pal.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if resp.clicked() {
+                    app.show_preview_modal = true;
                 }
             });
 
@@ -617,6 +803,40 @@ fn show_prerender_and_master(app: &mut StudioApp, ui: &mut egui::Ui) {
         });
 }
 
+pub fn show_preview_window(app: &mut StudioApp, ctx: &egui::Context) {
+    let mut open = app.show_preview_modal;
+    let pal = app.palette();
+    egui::Window::new(tr("Пре-рендер прожига"))
+        .open(&mut open)
+        .resizable(true)
+        .default_width(680.0)
+        .default_height(700.0)
+        .show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                let side = 620.0_f32.min(ui.available_width() - 16.0);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 8.0, pal.bg_log);
+                if let Some(ref tex) = app.design_tex {
+                    ui.painter().image(
+                        tex.id(),
+                        rect.shrink(4.0),
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        tr("Пре-рендер ещё не готов"),
+                        egui::FontId::proportional(16.0),
+                        pal.text_muted,
+                    );
+                }
+            });
+        });
+    app.show_preview_modal = open;
+}
+
 fn short_label(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
@@ -626,6 +846,8 @@ fn short_label(text: &str, max_chars: usize) -> String {
     shortened.push('…');
     shortened
 }
+
+struct LayerDragPayload(String);
 
 enum LayerOp {
     Select,

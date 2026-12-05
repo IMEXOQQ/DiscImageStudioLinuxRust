@@ -108,9 +108,9 @@ pub fn show_window(app: &mut StudioApp, ctx: &egui::Context) {
                 changed |= ui
                     .checkbox(
                         &mut app.settings.show_loupe,
-                        tr("Включить лупу пре-рендера (3x при наведении)"),
+                        tr("Увеличивать пре-рендер при наведении"),
                     )
-                    .on_hover_text(tr("Увеличенное окно контроля дизеринга на превью прожига"))
+                    .on_hover_text(tr("Показывать полное увеличенное превью рядом с курсором"))
                     .changed();
 
                 ui.add_space(4.0);

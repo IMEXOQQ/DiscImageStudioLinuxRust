@@ -377,6 +377,10 @@ pub struct ImageTransform {
     pub offset_y_mm: f64,
     #[serde(default)]
     pub rotation_deg: f64,
+    #[serde(default)]
+    pub flip_x: bool,
+    #[serde(default)]
+    pub flip_y: bool,
     #[serde(default = "default_true")]
     pub keep_aspect: bool,
     #[serde(default)]
@@ -402,9 +406,66 @@ impl Default for ImageTransform {
             offset_x_mm: 0.0,
             offset_y_mm: 0.0,
             rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: false,
             keep_aspect: true,
             invert_colors: false,
             alpha_threshold: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextLayout {
+    Straight,
+    Arc,
+}
+
+fn default_text_layout() -> TextLayout {
+    TextLayout::Arc
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextStyle {
+    pub text: String,
+    #[serde(default = "default_text_layout")]
+    pub layout: TextLayout,
+    #[serde(default = "default_text_radius")]
+    pub radius_mm: f64,
+    #[serde(default = "default_text_size")]
+    pub font_size_mm: f64,
+    #[serde(default)]
+    pub center_angle_deg: f64,
+    #[serde(default = "default_text_arc_span")]
+    pub arc_span_deg: f64,
+    #[serde(default)]
+    pub letter_spacing_mm: f64,
+    #[serde(default = "default_true")]
+    pub clockwise: bool,
+}
+
+fn default_text_radius() -> f64 {
+    48.0
+}
+fn default_text_size() -> f64 {
+    6.0
+}
+fn default_text_arc_span() -> f64 {
+    120.0
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            text: "DiscImageStudio".into(),
+            layout: TextLayout::Straight,
+            radius_mm: 48.0,
+            font_size_mm: 6.0,
+            center_angle_deg: -90.0,
+            arc_span_deg: 120.0,
+            letter_spacing_mm: 0.0,
+            clockwise: true,
         }
     }
 }
@@ -416,6 +477,8 @@ pub struct ImageLayer {
     pub name: String,
     #[serde(default)]
     pub image_path: String,
+    #[serde(default)]
+    pub text: Option<TextStyle>,
     #[serde(default = "default_true")]
     pub visible: bool,
     #[serde(default = "default_opacity")]
@@ -445,6 +508,7 @@ impl Default for ImageLayer {
             id: "layer-1".into(),
             name: "Слой 1".into(),
             image_path: String::new(),
+            text: None,
             visible: true,
             opacity: 1.0,
             transform: ImageTransform::default(),
@@ -521,6 +585,8 @@ pub fn sample_image_rgba_color_transformed(
 
     let w_max = (width - 1) as f64;
     let h_max = (height - 1) as f64;
+    let u = if transform.flip_x { w_max - u } else { u };
+    let v = if transform.flip_y { h_max - v } else { v };
     if u < 0.0 || u > w_max || v < 0.0 || v > h_max {
         return [0, 0, 0, 0];
     }

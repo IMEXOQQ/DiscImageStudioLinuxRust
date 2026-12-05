@@ -677,6 +677,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tool: tool.into(),
                 allow_rewritable_overwrite: allow_overwrite,
                 force_dvd_compat: false,
+                cdrskin_verbose: false,
                 eject_after: eject,
                 dry_run,
             };
