@@ -59,7 +59,7 @@ impl ProjectDocument {
             DiscFamily::BluRay => DiscParameters::default_bluray(),
         };
         Self {
-            schema_version: 2,
+            schema_version: 3,
             name: name.into(),
             preset_id: match family {
                 DiscFamily::Cd => "cd-80".into(),

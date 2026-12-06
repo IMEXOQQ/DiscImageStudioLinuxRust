@@ -13,6 +13,7 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("disc-image-studio")
+        .with_drag_and_drop(true)
         .with_title(crate::tf!(
             "DiscImageStudio Rust {} — LabelFlash / DiscT@2 & Калибровка",
             "DiscImageStudio Rust {} — LabelFlash / DiscT@2 & Calibration",

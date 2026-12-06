@@ -1,7 +1,8 @@
 use std::path::Path;
 use disc_burn::{
     analyze_burn_speed_profile, benchmark_burn_backends, build_burn_command,
-    configure_isolated_process_group, describe_media_manufacturer, diagnose_burn_failure,
+    burn_percent_from_telemetry_line, configure_isolated_process_group, describe_media_manufacturer,
+    diagnose_burn_failure,
     find_mount_for_device, parse_burn_telemetry_line, parse_cdrskin_minfo_output,
     parse_dvd_mediainfo_output, run_physical_speed_probe, stop_drive_spindle,
     terminate_child_process_group, BurnExecutor, BurnOptions, BurnTool, PhysicalProbeMode,
@@ -69,6 +70,70 @@ fn test_build_command_fixes_exit_code_252_pitfalls() {
     // Must snap 2x to 3x (supported speed)!
     assert_eq!(spec.effective_speed, Some(3.0));
     assert!(spec.args.contains(&"-speed=3".to_string()));
+}
+
+#[test]
+fn test_cdrskin_verbose_option_only_changes_cdrskin() {
+    for tool in BurnTool::ALL {
+        let spec = build_burn_command(
+            Path::new("/tmp/test.iso"),
+            &BurnOptions {
+                tool,
+                cdrskin_verbose: true,
+                ..Default::default()
+            },
+            None,
+        );
+        if tool == BurnTool::Cdrskin {
+            assert!(spec.args.contains(&"-v".to_string()));
+        } else {
+            assert!(!spec.args.contains(&"-v".to_string()));
+        }
+    }
+
+    let spec = build_burn_command(
+        Path::new("/tmp/test.iso"),
+        &BurnOptions {
+            tool: BurnTool::Cdrskin,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(!spec.args.contains(&"-v".to_string()));
+}
+
+#[test]
+fn test_cdrskin_progress_uses_written_bytes_not_buffer_percent() {
+    let mut percent = 0;
+    percent = burn_percent_from_telemetry_line(
+        "Track 01: 25 of 100 MB written (fifo 100%) [buf 99%] 4.0x.",
+        percent,
+    );
+    assert_eq!(percent, 25);
+    percent = burn_percent_from_telemetry_line(
+        "Track 01: 50 of 100 MB written (fifo 100%) [buf 100%] 4.0x.",
+        percent,
+    );
+    assert_eq!(percent, 50);
+    percent = burn_percent_from_telemetry_line(
+        "Track 01: 10 of 100 MB written (fifo 100%) [buf 100%] 4.0x.",
+        percent,
+    );
+    assert_eq!(percent, 50);
+    percent = burn_percent_from_telemetry_line(
+        "Track 01: 75 of 100 MB written (fifo 100%) [buf 100%] 4.0x.",
+        percent,
+    );
+    assert_eq!(percent, 75);
+    percent = burn_percent_from_telemetry_line(
+        "Track 01: 100 of 100 MB written (fifo 100%) [buf 100%] 4.0x.",
+        percent,
+    );
+    assert_eq!(percent, 99);
+    assert_eq!(
+        burn_percent_from_telemetry_line("4700372992/4700372992 (100.0%) @4.0x", percent),
+        99
+    );
 }
 
 #[test]

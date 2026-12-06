@@ -36,9 +36,10 @@ use disc_core::solver::{
     CircleFit, CurveFitResult, CurveTraceSegment, PhotoRectification,
 };
 use disc_core::{
-    compute_calibration_readback_stats, fine_ring_radii_mm, CalibrationPattern,
+    compute_calibration_readback_stats, fine_ring_radii_mm, render_text_full, render_text_tight,
+    CalibrationPattern,
     CalibrationReadbackStats, DiscFamily, DiscParameters, DiscPreset, ImageLayer, ImageTransform,
-    LoadedLayer, PresetStore, ProjectDocument, RecentProjectsStore,
+    LoadedLayer, PresetStore, ProjectDocument, RecentProjectsStore, TextStyle,
 };
 
 use crate::canvas::{
@@ -112,6 +113,16 @@ pub enum DesignSubPane {
     PreRender,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaintTool {
+    #[default]
+    Off,
+    Brush,
+    Eraser,
+    Line,
+    Ring,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveJob {
     Generating,
@@ -141,6 +152,24 @@ pub struct LayerCacheEntry {
     pub rgba: Arc<(Vec<u8>, usize, usize)>,
     pub preview_tex: Option<TextureHandle>,
     pub invert_cached: bool,
+    pub is_text: bool,
+    pub text_base_scale: Option<f64>,
+    pub content_bounds: Option<(u32, u32, u32, u32)>,
+    pub light_text_cached: bool,
+}
+
+impl LayerCacheEntry {
+    fn new(rgba: Vec<u8>, width: usize, height: usize) -> Self {
+        Self {
+            rgba: Arc::new((rgba, width, height)),
+            preview_tex: None,
+            invert_cached: false,
+            is_text: false,
+            text_base_scale: None,
+            content_bounds: None,
+            light_text_cached: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -186,6 +215,7 @@ pub struct StudioApp {
     pub show_new_project_modal: bool,
     pub show_new_calib_modal: bool,
     pub show_logs_modal: bool,
+    pub show_preview_modal: bool,
 
     // Project & Presets
     pub project: ProjectDocument,
@@ -210,6 +240,13 @@ pub struct StudioApp {
     pub design_tex: Option<TextureHandle>,
     pub design_tex_dim: usize,
     pub design_canvas: DesignCanvasState,
+    pub radial_copy_count: usize,
+    pub paint_tool: PaintTool,
+    pub paint_radius_mm: f64,
+    pub paint_dark: bool,
+    paint_last_point: Option<(f64, f64)>,
+    paint_start: Option<(f64, f64)>,
+    paint_undo_started: bool,
     pub preview_dirty: bool,
     pub preview_rendering: bool,
     pub preview_seq: u64,
@@ -281,6 +318,7 @@ pub struct StudioApp {
     pub burn_tool: BurnTool,
     pub allow_rw_overwrite: bool,
     pub force_dvd_compat: bool,
+    pub cdrskin_verbose: bool,
     pub auto_eject: bool,
     pub dry_run: bool,
     pub confirm_burn: bool,
@@ -479,6 +517,7 @@ impl StudioApp {
             show_new_project_modal: false,
             show_new_calib_modal: false,
             show_logs_modal: false,
+            show_preview_modal: false,
             project: default_project,
             project_path: None,
             recents,
@@ -497,6 +536,13 @@ impl StudioApp {
             design_tex: None,
             design_tex_dim: 0,
             design_canvas: DesignCanvasState::default(),
+            radial_copy_count: 4,
+            paint_tool: PaintTool::Off,
+            paint_radius_mm: 1.0,
+            paint_dark: true,
+            paint_last_point: None,
+            paint_start: None,
+            paint_undo_started: false,
             preview_dirty: true,
             preview_rendering: false,
             preview_seq: 0,
@@ -559,6 +605,7 @@ impl StudioApp {
             burn_custom_speed: 4.0,
             allow_rw_overwrite: false,
             force_dvd_compat: false,
+            cdrskin_verbose: false,
             dry_run: false,
             confirm_burn: false,
             burn_percent: 0,
@@ -1047,49 +1094,392 @@ impl StudioApp {
         if let Some(entry) = self.layer_cache.get(&key) {
             return Ok((entry.rgba.1, entry.rgba.2));
         }
-        let img = image::open(path).map_err(|e| crate::tf!("Ошибка открытия изображения: {}","Could not open image: {}", e))?;
+        let bytes = std::fs::read(path)
+            .map_err(|e| crate::tf!("Ошибка открытия изображения: {}","Could not open image: {}", e))?;
+        let img = image::load_from_memory(&bytes)
+            .map_err(|e| crate::tf!("Ошибка открытия изображения: {}","Could not open image: {}", e))?;
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
-        let entry = LayerCacheEntry {
-            rgba: Arc::new((rgba.into_raw(), w as usize, h as usize)),
-            preview_tex: None,
-            invert_cached: false,
-        };
+        let entry = LayerCacheEntry::new(rgba.into_raw(), w as usize, h as usize);
         self.layer_cache.insert(key, entry);
         Ok((w as usize, h as usize))
     }
 
     pub fn add_layer_from_path(&mut self, path: &Path) {
-        let pal = self.palette();
         match self.cache_image_path(path) {
             Ok((w, h)) => {
-                self.push_design_undo();
-                let id = self.next_layer_id();
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or(tr("Слой"))
                     .to_string();
-                let layer = ImageLayer {
-                    id: id.clone(),
-                    name,
-                    image_path: path.to_string_lossy().to_string(),
-                    visible: true,
-                    opacity: 1.0,
-                    transform: ImageTransform::default(),
-                    brightness: 0.0,
-                    contrast: 1.0,
-                    dither_strength_override: None,
-                    dither_algorithm_override: None,
-                };
-                self.project.layers.push(layer);
-                self.project.image_path = path.to_string_lossy().to_string();
-                self.selected_layer_id = Some(id);
-                self.mark_preview_dirty();
-                self.notify(crate::tf!("Добавлен слой ({}×{})","Layer added ({}×{})", w, h), pal.success);
+                self.push_new_layer(name, path.to_string_lossy().to_string(), w, h);
             }
-            Err(e) => self.notify(e, pal.danger),
+            Err(e) => {
+                let pal = self.palette();
+                self.notify(e, pal.danger);
+            }
         }
+    }
+
+    pub fn add_layer_from_bytes(&mut self, name: &str, bytes: &[u8]) {
+        let pal = self.palette();
+        match image::load_from_memory(bytes) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let key = format!("memory://{}", name);
+                self.layer_cache.insert(
+                    key.clone(),
+                    LayerCacheEntry::new(rgba.into_raw(), w as usize, h as usize),
+                );
+                self.push_new_layer(name.to_string(), key, w as usize, h as usize);
+            }
+            Err(e) => self.notify(
+                crate::tf!("Ошибка открытия изображения: {}","Could not open image: {}", e),
+                pal.danger,
+            ),
+        }
+    }
+
+    fn push_new_layer(&mut self, name: String, image_path: String, w: usize, h: usize) {
+        let pal = self.palette();
+        self.push_design_undo();
+        let id = self.next_layer_id();
+        self.project.layers.push(ImageLayer {
+            id: id.clone(),
+            name,
+            image_path: image_path.clone(),
+            text: None,
+            visible: true,
+            opacity: 1.0,
+            transform: ImageTransform::default(),
+            brightness: 0.0,
+            contrast: 1.0,
+            dither_strength_override: None,
+            dither_algorithm_override: None,
+        });
+        self.project.image_path = image_path;
+        self.selected_layer_id = Some(id);
+        self.mark_preview_dirty();
+        self.notify(crate::tf!("Добавлен слой ({}×{})","Layer added ({}×{})", w, h), pal.success);
+    }
+
+    pub fn add_text_layer(&mut self) {
+        let id = self.next_layer_id();
+        let style = TextStyle::default();
+        let name = style
+            .text
+            .chars()
+            .take(24)
+            .collect::<String>();
+        let layer = ImageLayer {
+            id: id.clone(),
+            name,
+            image_path: format!("text://{}", id),
+            text: Some(style),
+            visible: true,
+            opacity: 1.0,
+            transform: ImageTransform::default(),
+            brightness: 0.0,
+            contrast: 1.0,
+            dither_strength_override: None,
+            dither_algorithm_override: None,
+        };
+        self.push_design_undo();
+        self.project.layers.push(layer);
+        self.selected_layer_id = Some(id);
+        self.refresh_text_layer(self.project.layers.len() - 1);
+        self.mark_preview_dirty();
+    }
+
+    pub fn refresh_text_layer(&mut self, idx: usize) {
+        let Some(layer) = self.project.layers.get(idx) else {
+            return;
+        };
+        let Some(style) = layer.text.clone() else {
+            return;
+        };
+        let image_path = layer.image_path.clone();
+        let current_scale = layer.transform.scale;
+        let old_base = self
+            .layer_cache
+            .get(&image_path)
+            .and_then(|entry| entry.text_base_scale);
+        let rendered = if style.layout == disc_core::TextLayout::Arc {
+            render_text_full(&style, 1024)
+        } else {
+            render_text_tight(&style, 1024)
+        };
+        match rendered {
+            Ok(raster) => {
+                let base_scale = if style.text.trim().is_empty() {
+                    old_base.unwrap_or(current_scale)
+                } else {
+                    raster.base_scale(self.project.parameters.outer_radius_mm)
+                };
+                let user_scale = old_base
+                    .filter(|old| old.is_finite() && *old > 0.001)
+                    .map(|old| current_scale / old)
+                    .unwrap_or(current_scale);
+                self.project.layers[idx].transform.scale = base_scale * user_scale;
+                let (w, h) = raster.image.dimensions();
+                let content_bounds = raster.content_bounds;
+                let mut entry = LayerCacheEntry::new(raster.image.into_raw(), w as usize, h as usize);
+                entry.is_text = true;
+                entry.text_base_scale = Some(base_scale);
+                entry.content_bounds = content_bounds;
+                self.layer_cache.insert(image_path, entry);
+            }
+            Err(e) => {
+                let pal = self.palette();
+                self.notify(e, pal.warning);
+            }
+        }
+    }
+
+    fn layer_pixel_from_disc(
+        layer: &ImageLayer,
+        entry: &LayerCacheEntry,
+        x_mm: f64,
+        y_mm: f64,
+        outer_r_mm: f64,
+    ) -> Option<(f64, f64)> {
+        let transform = layer.transform;
+        let scale = if transform.scale > 0.001 { transform.scale } else { 1.0 };
+        let dx = x_mm - transform.offset_x_mm;
+        let dy = y_mm - transform.offset_y_mm;
+        let angle = -transform.rotation_deg.to_radians();
+        let rx = dx * angle.cos() - dy * angle.sin();
+        let ry = dx * angle.sin() + dy * angle.cos();
+        let norm_x = rx / (outer_r_mm * scale);
+        let norm_y = ry / (outer_r_mm * scale);
+        let (width, height) = (entry.rgba.1, entry.rgba.2);
+        let (u, v) = if transform.keep_aspect {
+            let max_dim = width.max(height) as f64;
+            let cx = (width as f64 - 1.0) * 0.5;
+            let cy = (height as f64 - 1.0) * 0.5;
+            let half_span = (max_dim - 1.0).max(1.0) * 0.5;
+            (cx + norm_x * half_span, cy + norm_y * half_span)
+        } else {
+            (
+                (norm_x + 1.0) * 0.5 * (width as f64 - 1.0),
+                (norm_y + 1.0) * 0.5 * (height as f64 - 1.0),
+            )
+        };
+        let u = if transform.flip_x { width as f64 - 1.0 - u } else { u };
+        let v = if transform.flip_y { height as f64 - 1.0 - v } else { v };
+        if u < 0.0 || v < 0.0 || u > width as f64 - 1.0 || v > height as f64 - 1.0 {
+            None
+        } else {
+            Some((u, v))
+        }
+    }
+
+    fn paint_rgba_line(
+        rgba: &mut [u8],
+        width: usize,
+        height: usize,
+        start: (f64, f64),
+        end: (f64, f64),
+        radius: f64,
+        dark: bool,
+        erase: bool,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let radius = radius.max(0.35);
+        let min_x = (start.0.min(end.0) - radius).floor().max(0.0) as usize;
+        let max_x = (start.0.max(end.0) + radius).ceil().min(width as f64 - 1.0) as usize;
+        let min_y = (start.1.min(end.1) - radius).floor().max(0.0) as usize;
+        let max_y = (start.1.max(end.1) + radius).ceil().min(height as f64 - 1.0) as usize;
+        let vx = end.0 - start.0;
+        let vy = end.1 - start.1;
+        let len_sq = vx * vx + vy * vy;
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let px = x as f64 + 0.5;
+                let py = y as f64 + 0.5;
+                let t = if len_sq > 1e-9 {
+                    (((px - start.0) * vx + (py - start.1) * vy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = start.0 + vx * t;
+                let cy = start.1 + vy * t;
+                if (px - cx).powi(2) + (py - cy).powi(2) <= radius * radius {
+                    let idx = (y * width + x) * 4;
+                    let value = if dark { 0 } else { 255 };
+                    rgba[idx] = value;
+                    rgba[idx + 1] = value;
+                    rgba[idx + 2] = value;
+                    rgba[idx + 3] = if erase { 0 } else { 255 };
+                }
+            }
+        }
+    }
+
+    fn paint_rgba_ring(
+        rgba: &mut [u8],
+        width: usize,
+        height: usize,
+        center: (f64, f64),
+        radius: f64,
+        thickness: f64,
+        dark: bool,
+    ) {
+        let radius = radius.max(0.0);
+        let thickness = thickness.max(0.35);
+        for y in 0..height {
+            for x in 0..width {
+                let distance = ((x as f64 + 0.5 - center.0).powi(2) + (y as f64 + 0.5 - center.1).powi(2)).sqrt();
+                if (distance - radius).abs() <= thickness {
+                    let idx = (y * width + x) * 4;
+                    let value = if dark { 0 } else { 255 };
+                    rgba[idx] = value;
+                    rgba[idx + 1] = value;
+                    rgba[idx + 2] = value;
+                    rgba[idx + 3] = 255;
+                }
+            }
+        }
+    }
+
+    fn paint_stroke(&mut self, start: (f64, f64), end: (f64, f64), ring: bool) {
+        let Some(layer) = self.selected_layer_index().map(|idx| self.project.layers[idx].clone()) else {
+            return;
+        };
+        let outer_r_mm = self.project.parameters.outer_radius_mm;
+        let radius_mm = self.paint_radius_mm;
+        let dark = self.paint_dark;
+        let erase = matches!(self.paint_tool, PaintTool::Eraser);
+        let Some(entry) = self.layer_cache.get_mut(&layer.image_path) else {
+            return;
+        };
+        let (width, height) = (entry.rgba.1, entry.rgba.2);
+        let scale = if layer.transform.scale > 0.001 { layer.transform.scale } else { 1.0 };
+        let radius_px = radius_mm / (outer_r_mm * scale) * width.max(height) as f64 * 0.5;
+        let Some(start_px) = Self::layer_pixel_from_disc(&layer, entry, start.0, start.1, outer_r_mm) else {
+            return;
+        };
+        let Some(end_px) = Self::layer_pixel_from_disc(&layer, entry, end.0, end.1, outer_r_mm) else {
+            return;
+        };
+        let rgba = Arc::make_mut(&mut entry.rgba);
+        if ring {
+            let radius = ((end_px.0 - start_px.0).powi(2) + (end_px.1 - start_px.1).powi(2)).sqrt();
+            Self::paint_rgba_ring(&mut rgba.0, width, height, start_px, radius, radius_px, dark);
+        } else {
+            Self::paint_rgba_line(&mut rgba.0, width, height, start_px, end_px, radius_px, dark, erase);
+        }
+        entry.preview_tex = None;
+        self.mark_preview_dirty();
+    }
+
+    pub fn handle_paint_input(
+        &mut self,
+        pointer_pos: egui::Pos2,
+        disc_center: egui::Pos2,
+        px_per_mm: f32,
+        primary_pressed: bool,
+        primary_down: bool,
+    ) {
+        if self.paint_tool == PaintTool::Off {
+            return;
+        }
+        let local = (
+            (pointer_pos.x - disc_center.x) as f64 / px_per_mm as f64,
+            (pointer_pos.y - disc_center.y) as f64 / px_per_mm as f64,
+        );
+        match self.paint_tool {
+            PaintTool::Brush | PaintTool::Eraser => {
+                if primary_down {
+                    if !self.paint_undo_started {
+                        self.push_design_undo();
+                        self.paint_undo_started = true;
+                    }
+                    let start = self.paint_last_point.unwrap_or(local);
+                    self.paint_stroke(start, local, false);
+                    self.paint_last_point = Some(local);
+                } else {
+                    self.paint_last_point = None;
+                    self.paint_start = None;
+                    self.paint_undo_started = false;
+                }
+            }
+            PaintTool::Line | PaintTool::Ring => {
+                if primary_pressed {
+                    if !self.paint_undo_started {
+                        self.push_design_undo();
+                        self.paint_undo_started = true;
+                    }
+                    self.paint_start = Some(local);
+                }
+                if !primary_down {
+                    if let Some(start) = self.paint_start.take() {
+                        self.paint_stroke(start, local, self.paint_tool == PaintTool::Ring);
+                    }
+                    self.paint_undo_started = false;
+                }
+            }
+            PaintTool::Off => {}
+        }
+    }
+
+    fn clone_layer_with_new_id(&mut self, source: &ImageLayer) -> ImageLayer {
+        let id = self.next_layer_id();
+        let mut cloned = source.clone();
+        cloned.id = id.clone();
+        if cloned.text.is_some() {
+            cloned.image_path = format!("text://{}", id);
+        }
+        cloned
+    }
+
+    pub fn duplicate_selected_layer(&mut self) {
+        let Some(source) = self.selected_layer_index().map(|idx| self.project.layers[idx].clone()) else {
+            return;
+        };
+        self.push_design_undo();
+        let cloned = self.clone_layer_with_new_id(&source);
+        self.selected_layer_id = Some(cloned.id.clone());
+        self.project.layers.push(cloned);
+        self.mark_preview_dirty();
+    }
+
+    pub fn mirror_selected_layer(&mut self, flip_x: bool) {
+        let Some(source) = self.selected_layer_index().map(|idx| self.project.layers[idx].clone()) else {
+            return;
+        };
+        self.push_design_undo();
+        let mut cloned = self.clone_layer_with_new_id(&source);
+        if flip_x {
+            cloned.transform.flip_x = !cloned.transform.flip_x;
+        } else {
+            cloned.transform.flip_y = !cloned.transform.flip_y;
+        }
+        self.selected_layer_id = Some(cloned.id.clone());
+        self.project.layers.push(cloned);
+        self.mark_preview_dirty();
+    }
+
+    pub fn radial_copy_selected_layer(&mut self, count: usize) {
+        let Some(source) = self.selected_layer_index().map(|idx| self.project.layers[idx].clone()) else {
+            return;
+        };
+        let count = count.clamp(2, 64);
+        self.push_design_undo();
+        let step = 360.0 / count as f64;
+        let mut selected = None;
+        for index in 1..count {
+            let mut cloned = self.clone_layer_with_new_id(&source);
+            cloned.transform.rotation_deg = source.transform.rotation_deg + step * index as f64;
+            selected = Some(cloned.id.clone());
+            self.project.layers.push(cloned);
+        }
+        self.selected_layer_id = selected;
+        self.mark_preview_dirty();
     }
 
     pub fn selected_layer_index(&self) -> Option<usize> {
@@ -1128,6 +1518,20 @@ impl StudioApp {
         }
     }
 
+    pub fn move_layer_to(&mut self, from_idx: usize, to_idx: usize) {
+        if from_idx == to_idx
+            || from_idx >= self.project.layers.len()
+            || to_idx >= self.project.layers.len()
+        {
+            return;
+        }
+        self.push_design_undo();
+        let moved = self.project.layers.remove(from_idx);
+        self.selected_layer_id = Some(moved.id.clone());
+        self.project.layers.insert(to_idx, moved);
+        self.mark_preview_dirty();
+    }
+
     pub fn promote_legacy_image_if_needed(&mut self) {
         if self.project.layers.is_empty() && !self.project.image_path.trim().is_empty() {
             let p = PathBuf::from(&self.project.image_path);
@@ -1141,6 +1545,7 @@ impl StudioApp {
                 id: id.clone(),
                 name,
                 image_path: self.project.image_path.clone(),
+                text: None,
                 visible: true,
                 opacity: 1.0,
                 transform: self.project.parameters.transform.clone(),
@@ -1165,15 +1570,35 @@ impl StudioApp {
                 let _ = self.cache_image_path(&p);
             }
         }
+        let to_render_text: Vec<usize> = self
+            .project
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| layer.text.is_some() && !self.layer_cache.contains_key(&layer.image_path))
+            .map(|(idx, _)| idx)
+            .collect();
+        for idx in to_render_text {
+            self.refresh_text_layer(idx);
+        }
 
         let mut desired_invert: HashMap<String, bool> = HashMap::new();
         for layer in &self.project.layers {
             desired_invert.insert(layer.image_path.clone(), layer.transform.invert_colors);
         }
 
+        let background = self.palette().canvas_bg;
+        let canvas_dark = (background.r() as u32 * 299
+            + background.g() as u32 * 587
+            + background.b() as u32 * 114)
+            < 128_000;
         for (path_key, entry) in &mut self.layer_cache {
             let inv = *desired_invert.get(path_key).unwrap_or(&false);
-            if entry.preview_tex.is_some() && entry.invert_cached == inv {
+            let light_text = entry.is_text && (canvas_dark != inv);
+            if entry.preview_tex.is_some()
+                && entry.invert_cached == inv
+                && entry.light_text_cached == light_text
+            {
                 continue;
             }
             let (raw, w, h) = (&entry.rgba.0, entry.rgba.1, entry.rgba.2);
@@ -1200,7 +1625,14 @@ impl StudioApp {
             };
 
             let mut pixels = src_pixels;
-            if inv {
+            if entry.is_text {
+                let value = if light_text { 255 } else { 0 };
+                for px in pixels.chunks_exact_mut(4) {
+                    px[0] = value;
+                    px[1] = value;
+                    px[2] = value;
+                }
+            } else if inv {
                 for px in pixels.chunks_exact_mut(4) {
                     px[0] = 255 - px[0];
                     px[1] = 255 - px[1];
@@ -1214,6 +1646,7 @@ impl StudioApp {
                 TextureOptions::LINEAR,
             ));
             entry.invert_cached = inv;
+            entry.light_text_cached = light_text;
         }
     }
 
@@ -1228,12 +1661,14 @@ impl StudioApp {
                     LayerDrawItem {
                         tex: entry.preview_tex.as_ref(),
                         img_size: (entry.rgba.1, entry.rgba.2),
+                        frame_bounds: entry.content_bounds,
                         layer,
                     }
                 } else {
                     LayerDrawItem {
                         tex: None,
                         img_size: (1, 1),
+                        frame_bounds: None,
                         layer,
                     }
                 }
@@ -2221,6 +2656,7 @@ impl StudioApp {
                                 id: "calib-bd".into(),
                                 name: "BD Target".into(),
                                 image_path: String::new(),
+                                text: None,
                                 visible: true,
                                 opacity: 1.0,
                                 transform: ImageTransform::default(),
@@ -2345,6 +2781,7 @@ impl StudioApp {
             fifo_mb: self.burn_fifo_mb,
             allow_rewritable_overwrite: self.allow_rw_overwrite,
             force_dvd_compat: self.force_dvd_compat,
+            cdrskin_verbose: self.cdrskin_verbose,
             eject_after: self.auto_eject,
             dry_run: self.dry_run,
         }
@@ -2683,39 +3120,69 @@ impl StudioApp {
         // 1. Drag & Drop files into application window
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
-            if let Some(path) = file.path {
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let path_str = path.to_string_lossy();
+            let fallback_name = if file.name.is_empty() {
+                file.path
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(tr("Слой"))
+                    .to_string()
+            } else {
+                file.name.clone()
+            };
+            let mut handled = false;
+
+            if let Some(path) = file.path.as_ref() {
+                let path_str = path.to_string_lossy().to_lowercase();
                 if path_str.ends_with(".calib.json") {
-                    self.load_calibration_session_file(ctx, &path);
+                    self.load_calibration_session_file(ctx, path);
                     self.mode = WorkspaceMode::CalibrationWizard(CalibStage::PatternTrace);
-                } else if path_str.ends_with(".discproj.json") || ext == "json" {
+                    handled = true;
+                } else if path_str.ends_with(".discproj.json") || path_str.ends_with(".json") {
                     if matches!(self.mode, WorkspaceMode::CalibrationWizard(_)) {
-                        self.load_calibration_session_file(ctx, &path);
+                        self.load_calibration_session_file(ctx, path);
                     } else {
-                        self.open_project_file(&path);
+                        self.open_project_file(path);
                     }
-                } else if ["png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff"].contains(&ext.as_str()) {
+                    handled = true;
+                } else if path.is_file() {
                     match self.mode {
                         WorkspaceMode::CalibrationWizard(_) => {
-                            self.load_calibration_photo(ctx, &path);
+                            self.load_calibration_photo(ctx, path);
                             self.mode = WorkspaceMode::CalibrationWizard(CalibStage::PhotoRectify);
                         }
-                        WorkspaceMode::Project(_) => {
-                            self.add_layer_from_path(&path);
-                        }
+                        WorkspaceMode::Project(_) => self.add_layer_from_path(path),
                         WorkspaceMode::Launcher => {
                             let id = self.launcher_preset_id.clone();
                             let name = timestamped_name(self.launcher_family.label());
                             self.start_project_with_preset(&id, &name);
-                            self.add_layer_from_path(&path);
+                            self.add_layer_from_path(path);
                         }
                     }
+                    handled = true;
                 }
+            }
+
+            if handled {
+                continue;
+            }
+            if let Some(bytes) = file.bytes.as_ref() {
+                match self.mode {
+                    WorkspaceMode::Project(_) => self.add_layer_from_bytes(&fallback_name, bytes),
+                    WorkspaceMode::Launcher => {
+                        let id = self.launcher_preset_id.clone();
+                        let name = timestamped_name(self.launcher_family.label());
+                        self.start_project_with_preset(&id, &name);
+                        self.add_layer_from_bytes(&fallback_name, bytes);
+                    }
+                    WorkspaceMode::CalibrationWizard(_) => {}
+                }
+            } else {
+                let pal = self.palette();
+                self.notify(
+                    crate::tf!("Не удалось получить доступ к перетащенному файлу: {}","Could not access the dropped file: {}", fallback_name),
+                    pal.warning,
+                );
             }
         }
 
@@ -3080,6 +3547,34 @@ impl StudioApp {
             WorkspaceMode::CalibrationWizard(_) => views::calibration::show(self, ctx, ui),
         });
 
+        if !ctx.input(|input| input.raw.hovered_files.is_empty()) {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("file_drop_border"),
+            ));
+            painter.rect_stroke(
+                screen.shrink(5.0),
+                8.0,
+                egui::Stroke::new(3.0_f32, pal.accent),
+                egui::StrokeKind::Inside,
+            );
+            egui::Area::new(egui::Id::new("file_drop_hint"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        let text = if matches!(self.mode, WorkspaceMode::CalibrationWizard(_)) {
+                            tr("Отпустите фотографию или файл калибровки")
+                        } else {
+                            tr("Отпустите файлы, чтобы добавить слои или открыть проект")
+                        };
+                        ui.label(egui::RichText::new(text).size(16.0).strong());
+                    });
+                });
+        }
+
         if self.show_new_project_modal {
             views::home::show_new_project_modal(self, ctx);
         }
@@ -3091,6 +3586,9 @@ impl StudioApp {
         }
         if self.show_logs_modal {
             views::settings::show_logs_window(self, ctx);
+        }
+        if self.show_preview_modal {
+            views::design::show_preview_window(self, ctx);
         }
         if self.show_presets_modal {
             views::presets::show_window(self, ctx);
@@ -3183,17 +3681,14 @@ mod tests {
         let rgba = vec![255u8, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 0];
         app.layer_cache.insert(
             "mem://layer1.png".into(),
-            LayerCacheEntry {
-                rgba: Arc::new((rgba.clone(), 2, 2)),
-                preview_tex: None,
-                invert_cached: false,
-            },
+            LayerCacheEntry::new(rgba.clone(), 2, 2),
         );
         app.push_design_undo();
         app.project.layers.push(ImageLayer {
             id: "l1".into(),
             name: "Layer1.png".into(),
             image_path: "mem://layer1.png".into(),
+            text: None,
             visible: true,
             opacity: 1.0,
             transform: ImageTransform::default(),
@@ -3246,10 +3741,12 @@ mod tests {
         let _ = run_frame(&ctx, &mut app, 1200.0, 780.0);
 
         app.settings.show_advanced = true;
+        app.cdrskin_verbose = true;
         app.mode = WorkspaceMode::Project(ProjectStage::Generate);
         let _ = run_frame(&ctx, &mut app, 1100.0, 760.0);
         app.mode = WorkspaceMode::Project(ProjectStage::Burn);
         let _ = run_frame(&ctx, &mut app, 1100.0, 760.0);
+        assert!(app.current_burn_options(DiscFamily::Dvd).cdrskin_verbose);
         app.show_settings_modal = true;
         app.show_presets_modal = true;
         let _ = run_frame(&ctx, &mut app, 1240.0, 780.0);
@@ -3265,6 +3762,191 @@ mod tests {
 
         // Verify valid ToneProfile bounds pass validate()
         assert!(app.project.parameters.validate().is_ok());
+    }
+
+    #[test]
+    fn test_dropped_png_bytes_add_and_select_layer() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx.clone(), false);
+        app.mode = WorkspaceMode::Project(ProjectStage::Design);
+        app.has_active_project = true;
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let raw = egui::RawInput {
+            dropped_files: vec![egui::DroppedFile {
+                name: "dropped.png".into(),
+                bytes: Some(Arc::from(bytes.into_boxed_slice())),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| app.ui_frame(ctx));
+        assert_eq!(app.project.layers.len(), 1);
+        assert_eq!(app.selected_layer_index(), Some(0));
+        assert_eq!(app.project.layers[0].name, "dropped.png");
+        assert!(app.layer_cache.contains_key("memory://dropped.png"));
+    }
+
+    #[test]
+    fn test_dropped_path_without_extension_adds_layer() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx.clone(), false);
+        app.mode = WorkspaceMode::Project(ProjectStage::Design);
+        app.has_active_project = true;
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([0, 80, 255, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "disc-image-studio-drop-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let raw = egui::RawInput {
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(path.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| app.ui_frame(ctx));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(app.project.layers.len(), 1);
+        assert_eq!(app.selected_layer_index(), Some(0));
+        assert_eq!(app.layer_cache.get(&path.to_string_lossy().to_string()).unwrap().rgba.1, 3);
+    }
+
+    #[test]
+    fn test_layer_drag_reorder_updates_stack_and_undo() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx, false);
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            app.add_layer_from_bytes(name, &bytes);
+        }
+        let original: Vec<String> = app.project.layers.iter().map(|layer| layer.id.clone()).collect();
+        app.move_layer_to(0, 2);
+        let reordered: Vec<String> = app.project.layers.iter().map(|layer| layer.id.clone()).collect();
+        assert_eq!(reordered, vec![original[1].clone(), original[2].clone(), original[0].clone()]);
+        assert_eq!(app.selected_layer_id.as_deref(), Some(original[0].as_str()));
+
+        app.undo_design();
+        assert_eq!(app.project.layers.iter().map(|layer| layer.id.clone()).collect::<Vec<_>>(), original);
+        app.redo_design();
+        assert_eq!(app.project.layers.iter().map(|layer| layer.id.clone()).collect::<Vec<_>>(), reordered);
+    }
+
+    #[test]
+    fn test_layer_operations_and_radial_text() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx, false);
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        app.add_layer_from_bytes("base.png", &bytes);
+        app.duplicate_selected_layer();
+        assert_eq!(app.project.layers.len(), 2);
+        assert_ne!(app.project.layers[0].id, app.project.layers[1].id);
+
+        app.radial_copy_selected_layer(4);
+        assert_eq!(app.project.layers.len(), 5);
+        let rotations: Vec<f64> = app
+            .project
+            .layers
+            .iter()
+            .skip(2)
+            .map(|layer| layer.transform.rotation_deg)
+            .collect();
+        assert_eq!(rotations, vec![90.0, 180.0, 270.0]);
+
+        app.mirror_selected_layer(true);
+        assert_eq!(app.project.layers.len(), 6);
+        assert!(app.project.layers[5].transform.flip_x);
+
+        app.add_text_layer();
+        assert_eq!(app.project.layers.len(), 7);
+        let text_layer = app.project.layers.last().unwrap();
+        let style = text_layer.text.as_ref().unwrap();
+        assert_eq!(style.layout, disc_core::TextLayout::Straight);
+        assert!(text_layer.image_path.starts_with("text://"));
+        assert!(app.layer_cache.contains_key(&text_layer.image_path));
+    }
+
+    #[test]
+    fn test_text_scale_and_theme_contrast_are_preserved() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx.clone(), false);
+        app.add_text_layer();
+        let base = app.layer_cache.values().next().unwrap().text_base_scale.unwrap();
+        assert!(base < 1.0);
+        assert!(app.layer_cache.values().next().unwrap().rgba.1 < 1024);
+
+        app.project.layers[0].transform.scale = base * 1.5;
+        app.refresh_text_layer(0);
+        assert!((app.project.layers[0].transform.scale - base * 1.5).abs() < 1e-9);
+
+        app.settings.theme = ThemePreset::BreezeDark;
+        app.sync_layer_textures(&ctx);
+        let entry = app.layer_cache.values().next().unwrap();
+        assert!(entry.light_text_cached);
+        assert!(entry.rgba.0.chunks_exact(4).filter(|px| px[3] > 0).all(|px| px[..3] == [0, 0, 0]));
+
+        app.settings.theme = ThemePreset::BreezeLight;
+        app.sync_layer_textures(&ctx);
+        assert!(!app.layer_cache.values().next().unwrap().light_text_cached);
+    }
+
+    #[test]
+    fn test_arc_text_keeps_disc_centered_raster_with_compact_frame() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx, false);
+        app.add_text_layer();
+        app.project.layers[0].text.as_mut().unwrap().layout = disc_core::TextLayout::Arc;
+        app.refresh_text_layer(0);
+        let entry = app.layer_cache.values().next().unwrap();
+        assert_eq!((entry.rgba.1, entry.rgba.2), (1024, 1024));
+        let bounds = entry.content_bounds.unwrap();
+
+        let items = StudioApp::build_layer_draw_items(&app.project.layers, &app.layer_cache);
+        assert_eq!(items[0].frame_bounds, Some(bounds));
+    }
+
+    #[test]
+    fn test_paint_tools_modify_selected_raster() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx, false);
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        app.add_layer_from_bytes("paint.png", &bytes);
+        app.paint_tool = PaintTool::Brush;
+        app.paint_radius_mm = 100.0;
+        app.handle_paint_input(egui::pos2(0.0, 0.0), egui::pos2(0.0, 0.0), 1.0, true, true);
+        let entry = app.layer_cache.get("memory://paint.png").unwrap();
+        assert!(entry.rgba.0.chunks_exact(4).all(|px| px == [0, 0, 0, 255]), "{:?}", entry.rgba.0);
+
+        app.paint_tool = PaintTool::Eraser;
+        app.handle_paint_input(egui::pos2(0.0, 0.0), egui::pos2(0.0, 0.0), 1.0, true, true);
+        let entry = app.layer_cache.get("memory://paint.png").unwrap();
+        assert!(entry.rgba.0.chunks_exact(4).all(|px| px[3] == 0));
+
+        app.paint_tool = PaintTool::Ring;
+        app.handle_paint_input(egui::pos2(0.0, 0.0), egui::pos2(0.0, 0.0), 1.0, true, false);
+        app.handle_paint_input(egui::pos2(10.0, 0.0), egui::pos2(0.0, 0.0), 1.0, false, false);
+        let entry = app.layer_cache.get("memory://paint.png").unwrap();
+        assert!(entry.rgba.0.chunks_exact(4).any(|px| px == [0, 0, 0, 255]));
     }
 
     #[test]

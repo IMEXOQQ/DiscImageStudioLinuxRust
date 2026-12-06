@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "disc-burn"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "disc-core",
  "libc",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "disc-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "disc-burn",
@@ -918,8 +918,9 @@ dependencies = [
 
 [[package]]
 name = "disc-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "ab_glyph",
  "chrono",
  "dirs",
  "image",
@@ -932,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "disc-gui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "disc-burn",

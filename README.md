@@ -24,7 +24,7 @@ Detailed documentation is split across pages in the [`wiki/`](./wiki/Home.md) di
   - **Project** — `1. Design` → `2. Generate` → `3. Write`.
   - **Calibration wizard** — an isolated four-step calibration cycle that saves a new user preset.
 - **Draggable panel splitters**: draggable column borders (`split_columns_draggable`) with widths saved to `~/.config/disc-image-studio/app_settings.json`.
-- **Themes and settings**: eight themes — `System (KDE/GTK)` (reads `~/.config/kdeglobals` and GTK `settings.ini`), `Breeze Dark / Light`, `Adwaita Dark / Light`, `Nord`, and `Catppuccin Mocha / Latte`, plus guides, transform-frame, and preview-loupe options. The simple interface is enabled by default; **Advanced settings** expose the backend, FIFO, engineering flags, physical tests, and technical log.
+- **Themes and settings**: eight themes — `System (KDE/GTK)` (reads `~/.config/kdeglobals` and GTK `settings.ini`), `Breeze Dark / Light`, `Adwaita Dark / Light`, `Nord`, and `Catppuccin Mocha / Latte`, plus guides, transform-frame, and hover-to-enlarge preview options. The simple interface is enabled by default; **Advanced settings** expose the backend, FIFO, engineering flags, physical tests, and technical log.
 - **Russian and English UI**: the application detects the system locale, selecting Russian for Russian locales and English for all other locales or when locale detection is unavailable. An explicit language choice is saved in `app_settings.json`; buttons, tooltips, file dialogs, and statuses are translated in both basic and advanced modes.
 
 ### 2. Multilayer PNG/JPG design and burn preview
@@ -105,10 +105,10 @@ Installed files:
 ### Build the versioned AppImage
 ```bash
 ./scripts/build_appimage.sh
-# dist/DiscImageStudio-0.1.1-x86_64.AppImage
-# dist/DiscImageStudio-0.1.1-x86_64.AppImage.sha256
+# dist/DiscImageStudio-0.1.2-x86_64.AppImage
+# dist/DiscImageStudio-0.1.2-x86_64.AppImage.sha256
 ```
-The script reads the version from `Cargo.toml`, bundles the writing tools, creates a compatibility symlink `DiscImageStudio-x86_64.AppImage`, and writes a SHA-256 checksum. Verify it with `sha256sum -c dist/DiscImageStudio-0.1.1-x86_64.AppImage.sha256`.
+The script reads the version from `Cargo.toml`, bundles the writing tools, creates a compatibility symlink `DiscImageStudio-x86_64.AppImage`, and writes a SHA-256 checksum. Verify it with `sha256sum -c dist/DiscImageStudio-0.1.2-x86_64.AppImage.sha256`.
 
 ### CLI quick start (`disc-studio`)
 ```bash

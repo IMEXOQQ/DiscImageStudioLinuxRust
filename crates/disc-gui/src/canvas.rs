@@ -30,15 +30,29 @@ enum TransformDragMode {
     },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DesignCanvasState {
     drag: Option<TransformDragMode>,
     pub is_interacting: bool,
+    pub zoom: f32,
+    pub pan: Vec2,
+}
+
+impl Default for DesignCanvasState {
+    fn default() -> Self {
+        Self {
+            drag: None,
+            is_interacting: false,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+        }
+    }
 }
 
 pub struct LayerDrawItem<'a> {
     pub tex: Option<&'a TextureHandle>,
     pub img_size: (usize, usize),
+    pub frame_bounds: Option<(u32, u32, u32, u32)>,
     pub layer: &'a ImageLayer,
 }
 
@@ -50,29 +64,44 @@ pub struct DesignCanvasOutcome {
 fn layer_quad_screen(
     layer: &ImageLayer,
     img_size: (usize, usize),
+    frame_bounds: Option<(u32, u32, u32, u32)>,
     sampling_outer_mm: f64,
     disc_center: Pos2,
     px_per_mm: f32,
 ) -> [Pos2; 4] {
     let tr = &layer.transform;
-    let (half_w_mm, half_h_mm) = if img_size.0 > 0 && img_size.1 > 0 {
-        let sc = if tr.scale > 0.001 && tr.scale.is_finite() {
-            tr.scale
-        } else {
-            1.0
-        };
-        if tr.keep_aspect {
-            let max_span = (img_size.0.max(img_size.1) as f64 - 1.0).max(1.0);
-            let hw = ((img_size.0 as f64 - 1.0).max(1.0) / max_span) * sampling_outer_mm * sc;
-            let hh = ((img_size.1 as f64 - 1.0).max(1.0) / max_span) * sampling_outer_mm * sc;
-            (hw, hh)
-        } else {
-            (sampling_outer_mm * sc, sampling_outer_mm * sc)
-        }
+    let sc = if tr.scale > 0.001 && tr.scale.is_finite() {
+        tr.scale
     } else {
-        (sampling_outer_mm, sampling_outer_mm)
+        1.0
     };
-
+    let (min_x, min_y, max_x, max_y) = frame_bounds.unwrap_or((
+        0,
+        0,
+        img_size.0.saturating_sub(1) as u32,
+        img_size.1.saturating_sub(1) as u32,
+    ));
+    let to_mm = |x: u32, y: u32| {
+        if tr.keep_aspect && img_size.0 > 0 && img_size.1 > 0 {
+            let max_span = (img_size.0.max(img_size.1) as f64 - 1.0).max(1.0);
+            let cx = (img_size.0 as f64 - 1.0) * 0.5;
+            let cy = (img_size.1 as f64 - 1.0) * 0.5;
+            let half_span = max_span * 0.5;
+            (
+                (x as f64 - cx) / half_span * sampling_outer_mm * sc,
+                (y as f64 - cy) / half_span * sampling_outer_mm * sc,
+            )
+        } else {
+            let width = (img_size.0 as f64 - 1.0).max(1.0);
+            let height = (img_size.1 as f64 - 1.0).max(1.0);
+            (
+                (x as f64 / width * 2.0 - 1.0) * sampling_outer_mm * sc,
+                (y as f64 / height * 2.0 - 1.0) * sampling_outer_mm * sc,
+            )
+        }
+    };
+    let (left, top) = to_mm(min_x, min_y);
+    let (right, bottom) = to_mm(max_x, max_y);
     let rot_rad = tr.rotation_deg.to_radians();
     let cos_r = rot_rad.cos();
     let sin_r = rot_rad.sin();
@@ -86,10 +115,10 @@ fn layer_quad_screen(
     };
 
     [
-        to_scr(-half_w_mm, -half_h_mm),
-        to_scr(half_w_mm, -half_h_mm),
-        to_scr(half_w_mm, half_h_mm),
-        to_scr(-half_w_mm, half_h_mm),
+        to_scr(left, top),
+        to_scr(right, top),
+        to_scr(right, bottom),
+        to_scr(left, bottom),
     ]
 }
 
@@ -138,8 +167,8 @@ pub fn draw_multilayer_design_canvas(
 
     let view_outer_mm = if outer_radius_mm <= 42.0 { 40.0 } else { 60.0 };
     let sq_side = (rect.width().min(rect.height()) - 28.0).max(160.0);
-    let disc_center = rect.center();
-    let px_per_mm = sq_side / (2.0 * view_outer_mm as f32);
+    let disc_center = rect.center() + state.pan;
+    let px_per_mm = sq_side / (2.0 * view_outer_mm as f32) * state.zoom.clamp(0.2, 8.0);
 
     let disc_outer_px = (view_outer_mm as f32) * px_per_mm;
     let hub_hole_px = 7.5_f32 * px_per_mm;
@@ -159,24 +188,37 @@ pub fn draw_multilayer_design_canvas(
             continue;
         }
         any_visible = true;
-        let corners = layer_quad_screen(
+        let mesh_corners = layer_quad_screen(
             item.layer,
             item.img_size,
+            None,
             sampling_outer_mm,
             disc_center,
             px_per_mm,
         );
-        all_quads.push((idx, corners));
+        let frame_corners = layer_quad_screen(
+            item.layer,
+            item.img_size,
+            item.frame_bounds,
+            sampling_outer_mm,
+            disc_center,
+            px_per_mm,
+        );
+        all_quads.push((idx, frame_corners));
         if Some(idx) == selected_idx {
-            active_quad_and_size = Some((corners, item.img_size));
+            active_quad_and_size = Some((frame_corners, item.img_size));
         }
         if let Some(texture) = item.tex {
             let mut mesh = Mesh::with_texture(texture.id());
+            let left = if item.layer.transform.flip_x { 1.0 } else { 0.0 };
+            let right = if item.layer.transform.flip_x { 0.0 } else { 1.0 };
+            let top = if item.layer.transform.flip_y { 1.0 } else { 0.0 };
+            let bottom = if item.layer.transform.flip_y { 0.0 } else { 1.0 };
             let uvs = [
-                Pos2::new(0.0, 0.0),
-                Pos2::new(1.0, 0.0),
-                Pos2::new(1.0, 1.0),
-                Pos2::new(0.0, 1.0),
+                Pos2::new(left, top),
+                Pos2::new(right, top),
+                Pos2::new(right, bottom),
+                Pos2::new(left, bottom),
             ];
             let alpha = (item.layer.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             let b_factor = (1.0 + item.layer.brightness / 128.0).clamp(0.45, 1.45);
@@ -184,7 +226,7 @@ pub fn draw_multilayer_design_canvas(
             let tint = Color32::from_rgba_unmultiplied(tint_v, tint_v, tint_v, alpha);
             for i in 0..4 {
                 mesh.vertices.push(Vertex {
-                    pos: corners[i],
+                    pos: mesh_corners[i],
                     uv: uvs[i],
                     color: tint,
                 });
@@ -255,7 +297,28 @@ pub fn draw_multilayer_design_canvas(
     let shift_held = ui.input(|i| i.modifiers.shift);
     let alt_held = ui.input(|i| i.modifiers.alt);
 
+    if state.drag.is_none()
+        && (resp.dragged_by(PointerButton::Middle) || resp.dragged_by(PointerButton::Secondary))
+    {
+        state.pan += resp.drag_delta();
+    }
+
     if let (Some(active_layer), Some((corners, _))) = (active_layer_mut, active_quad_and_size) {
+        resp.context_menu(|ui| {
+            ui.label(egui::RichText::new(&active_layer.name).strong());
+            ui.separator();
+            if ui.button(tr("Отразить по горизонтали")).clicked() {
+                active_layer.transform.flip_x = !active_layer.transform.flip_x;
+                outcome.transform_changed = true;
+                ui.close();
+            }
+            if ui.button(tr("Отразить по вертикали")).clicked() {
+                active_layer.transform.flip_y = !active_layer.transform.flip_y;
+                outcome.transform_changed = true;
+                ui.close();
+            }
+        });
+
         let tr = &mut active_layer.transform;
         let img_center_screen = Pos2::new(
             disc_center.x + (tr.offset_x_mm as f32) * px_per_mm,
@@ -455,9 +518,16 @@ pub fn draw_multilayer_design_canvas(
                     i.smooth_scroll_delta.y = 0.0;
                     i.raw_scroll_delta.y = 0.0;
                 });
-                let factor = (1.0 + (scroll as f64) * 0.0018).clamp(0.85, 1.18);
-                tr.scale = (tr.scale * factor).clamp(0.08, 6.0);
-                outcome.transform_changed = true;
+                let factor = (1.0 + scroll * 0.0018).clamp(0.85, 1.18);
+                apply_zoom_to_cursor(
+                    &mut state.zoom,
+                    &mut state.pan,
+                    factor,
+                    sq_side / (2.0 * view_outer_mm as f32),
+                    egui::vec2(2.0 * view_outer_mm as f32, 2.0 * view_outer_mm as f32),
+                    rect.center(),
+                    pointer_pos.unwrap_or_else(|| rect.center()),
+                );
             }
         }
 
@@ -492,7 +562,7 @@ pub fn draw_multilayer_design_canvas(
     painter.text(
         rect.left_bottom() + Vec2::new(10.0, -7.0),
         egui::Align2::LEFT_BOTTOM,
-        tr("Перетаск: сдвиг • Углы: масштаб • Верхний маркер: поворот (Shift 15°) • Колёсико: зум"),
+        tr("Перетаск: сдвиг • Углы: масштаб • Верхний маркер: поворот • Колёсико: зум • ПКМ: отражение"),
         egui::FontId::proportional(11.0),
         pal.text_muted,
     );
@@ -1595,5 +1665,23 @@ mod tests {
 
         assert!((screen_after.x - cursor.x).abs() < 1e-3);
         assert!((screen_after.y - cursor.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_text_frame_bounds_do_not_move_transform_origin() {
+        let layer = ImageLayer::default();
+        let full = layer_quad_screen(&layer, (1024, 1024), None, 58.0, Pos2::ZERO, 1.0);
+        let compact = layer_quad_screen(
+            &layer,
+            (1024, 1024),
+            Some((255, 255, 768, 768)),
+            58.0,
+            Pos2::ZERO,
+            1.0,
+        );
+        assert!(compact[1].x - compact[0].x < full[1].x - full[0].x);
+        assert!(compact[2].y - compact[1].y < full[2].y - full[1].y);
+        assert!((compact[0].x + compact[1].x).abs() < 1e-4);
+        assert!((compact[0].y + compact[3].y).abs() < 1e-4);
     }
 }
