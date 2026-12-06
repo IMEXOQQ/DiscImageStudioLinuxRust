@@ -52,6 +52,7 @@ impl Default for DesignCanvasState {
 pub struct LayerDrawItem<'a> {
     pub tex: Option<&'a TextureHandle>,
     pub img_size: (usize, usize),
+    pub frame_bounds: Option<(u32, u32, u32, u32)>,
     pub layer: &'a ImageLayer,
 }
 
@@ -63,29 +64,44 @@ pub struct DesignCanvasOutcome {
 fn layer_quad_screen(
     layer: &ImageLayer,
     img_size: (usize, usize),
+    frame_bounds: Option<(u32, u32, u32, u32)>,
     sampling_outer_mm: f64,
     disc_center: Pos2,
     px_per_mm: f32,
 ) -> [Pos2; 4] {
     let tr = &layer.transform;
-    let (half_w_mm, half_h_mm) = if img_size.0 > 0 && img_size.1 > 0 {
-        let sc = if tr.scale > 0.001 && tr.scale.is_finite() {
-            tr.scale
-        } else {
-            1.0
-        };
-        if tr.keep_aspect {
-            let max_span = (img_size.0.max(img_size.1) as f64 - 1.0).max(1.0);
-            let hw = ((img_size.0 as f64 - 1.0).max(1.0) / max_span) * sampling_outer_mm * sc;
-            let hh = ((img_size.1 as f64 - 1.0).max(1.0) / max_span) * sampling_outer_mm * sc;
-            (hw, hh)
-        } else {
-            (sampling_outer_mm * sc, sampling_outer_mm * sc)
-        }
+    let sc = if tr.scale > 0.001 && tr.scale.is_finite() {
+        tr.scale
     } else {
-        (sampling_outer_mm, sampling_outer_mm)
+        1.0
     };
-
+    let (min_x, min_y, max_x, max_y) = frame_bounds.unwrap_or((
+        0,
+        0,
+        img_size.0.saturating_sub(1) as u32,
+        img_size.1.saturating_sub(1) as u32,
+    ));
+    let to_mm = |x: u32, y: u32| {
+        if tr.keep_aspect && img_size.0 > 0 && img_size.1 > 0 {
+            let max_span = (img_size.0.max(img_size.1) as f64 - 1.0).max(1.0);
+            let cx = (img_size.0 as f64 - 1.0) * 0.5;
+            let cy = (img_size.1 as f64 - 1.0) * 0.5;
+            let half_span = max_span * 0.5;
+            (
+                (x as f64 - cx) / half_span * sampling_outer_mm * sc,
+                (y as f64 - cy) / half_span * sampling_outer_mm * sc,
+            )
+        } else {
+            let width = (img_size.0 as f64 - 1.0).max(1.0);
+            let height = (img_size.1 as f64 - 1.0).max(1.0);
+            (
+                (x as f64 / width * 2.0 - 1.0) * sampling_outer_mm * sc,
+                (y as f64 / height * 2.0 - 1.0) * sampling_outer_mm * sc,
+            )
+        }
+    };
+    let (left, top) = to_mm(min_x, min_y);
+    let (right, bottom) = to_mm(max_x, max_y);
     let rot_rad = tr.rotation_deg.to_radians();
     let cos_r = rot_rad.cos();
     let sin_r = rot_rad.sin();
@@ -99,10 +115,10 @@ fn layer_quad_screen(
     };
 
     [
-        to_scr(-half_w_mm, -half_h_mm),
-        to_scr(half_w_mm, -half_h_mm),
-        to_scr(half_w_mm, half_h_mm),
-        to_scr(-half_w_mm, half_h_mm),
+        to_scr(left, top),
+        to_scr(right, top),
+        to_scr(right, bottom),
+        to_scr(left, bottom),
     ]
 }
 
@@ -172,16 +188,25 @@ pub fn draw_multilayer_design_canvas(
             continue;
         }
         any_visible = true;
-        let corners = layer_quad_screen(
+        let mesh_corners = layer_quad_screen(
             item.layer,
             item.img_size,
+            None,
             sampling_outer_mm,
             disc_center,
             px_per_mm,
         );
-        all_quads.push((idx, corners));
+        let frame_corners = layer_quad_screen(
+            item.layer,
+            item.img_size,
+            item.frame_bounds,
+            sampling_outer_mm,
+            disc_center,
+            px_per_mm,
+        );
+        all_quads.push((idx, frame_corners));
         if Some(idx) == selected_idx {
-            active_quad_and_size = Some((corners, item.img_size));
+            active_quad_and_size = Some((frame_corners, item.img_size));
         }
         if let Some(texture) = item.tex {
             let mut mesh = Mesh::with_texture(texture.id());
@@ -201,7 +226,7 @@ pub fn draw_multilayer_design_canvas(
             let tint = Color32::from_rgba_unmultiplied(tint_v, tint_v, tint_v, alpha);
             for i in 0..4 {
                 mesh.vertices.push(Vertex {
-                    pos: corners[i],
+                    pos: mesh_corners[i],
                     uv: uvs[i],
                     color: tint,
                 });
@@ -1640,5 +1665,23 @@ mod tests {
 
         assert!((screen_after.x - cursor.x).abs() < 1e-3);
         assert!((screen_after.y - cursor.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_text_frame_bounds_do_not_move_transform_origin() {
+        let layer = ImageLayer::default();
+        let full = layer_quad_screen(&layer, (1024, 1024), None, 58.0, Pos2::ZERO, 1.0);
+        let compact = layer_quad_screen(
+            &layer,
+            (1024, 1024),
+            Some((255, 255, 768, 768)),
+            58.0,
+            Pos2::ZERO,
+            1.0,
+        );
+        assert!(compact[1].x - compact[0].x < full[1].x - full[0].x);
+        assert!(compact[2].y - compact[1].y < full[2].y - full[1].y);
+        assert!((compact[0].x + compact[1].x).abs() < 1e-4);
+        assert!((compact[0].y + compact[3].y).abs() < 1e-4);
     }
 }

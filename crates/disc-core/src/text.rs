@@ -262,6 +262,7 @@ pub struct TextRaster {
     pub image: RgbaImage,
     pub outer_mm: f64,
     pub source_dim: u32,
+    pub content_bounds: Option<(u32, u32, u32, u32)>,
 }
 
 impl TextRaster {
@@ -277,6 +278,14 @@ impl TextRaster {
 }
 
 pub fn render_text_tight(style: &TextStyle, dim: u32) -> Result<TextRaster, String> {
+    render_text_raster(style, dim, true)
+}
+
+pub fn render_text_full(style: &TextStyle, dim: u32) -> Result<TextRaster, String> {
+    render_text_raster(style, dim, false)
+}
+
+fn render_text_raster(style: &TextStyle, dim: u32, tight: bool) -> Result<TextRaster, String> {
     let image = render_text(style, dim)?;
     let mut min_x = dim;
     let mut min_y = dim;
@@ -292,22 +301,30 @@ pub fn render_text_tight(style: &TextStyle, dim: u32) -> Result<TextRaster, Stri
             max_y = max_y.max(y);
         }
     }
-    let cropped = if has_pixels {
+    let bounds = has_pixels.then(|| {
         let padding = 8;
-        min_x = min_x.saturating_sub(padding);
-        min_y = min_y.saturating_sub(padding);
-        max_x = (max_x + padding).min(dim - 1);
-        max_y = (max_y + padding).min(dim - 1);
-        image::imageops::crop_imm(
-            &image,
-            min_x,
-            min_y,
-            max_x - min_x + 1,
-            max_y - min_y + 1,
+        (
+            min_x.saturating_sub(padding),
+            min_y.saturating_sub(padding),
+            (max_x + padding).min(dim - 1),
+            (max_y + padding).min(dim - 1),
         )
-        .to_image()
+    });
+    let cropped = if tight {
+        if let Some((min_x, min_y, max_x, max_y)) = bounds {
+            image::imageops::crop_imm(
+                &image,
+                min_x,
+                min_y,
+                max_x - min_x + 1,
+                max_y - min_y + 1,
+            )
+            .to_image()
+        } else {
+            RgbaImage::new(1, 1)
+        }
     } else {
-        RgbaImage::new(1, 1)
+        image
     };
     let radius_mm = style.radius_mm.clamp(1.0, 1000.0);
     let font_size_mm = style.font_size_mm.clamp(0.1, 100.0);
@@ -315,6 +332,7 @@ pub fn render_text_tight(style: &TextStyle, dim: u32) -> Result<TextRaster, Stri
         image: cropped,
         outer_mm: (radius_mm + font_size_mm * 1.5).max(10.0),
         source_dim: dim,
+        content_bounds: if tight { None } else { bounds },
     })
 }
 
@@ -409,6 +427,19 @@ mod tests {
         assert!(raster.image.width() < 512 || raster.image.height() < 512);
         assert!(raster.base_scale(58.0) < 1.0);
         assert!(!system_fonts().is_empty());
+    }
+
+    #[test]
+    fn full_arc_raster_preserves_disc_center() {
+        let style = TextStyle {
+            text: "CENTERED ARC".into(),
+            layout: TextLayout::Arc,
+            ..Default::default()
+        };
+        let raster = render_text_full(&style, 512).unwrap();
+        assert_eq!(raster.image.dimensions(), (512, 512));
+        let (min_x, min_y, max_x, max_y) = raster.content_bounds.unwrap();
+        assert!(min_x > 0 || min_y > 0 || max_x < 511 || max_y < 511);
     }
 
     #[test]

@@ -36,7 +36,8 @@ use disc_core::solver::{
     CircleFit, CurveFitResult, CurveTraceSegment, PhotoRectification,
 };
 use disc_core::{
-    compute_calibration_readback_stats, fine_ring_radii_mm, render_text_tight, CalibrationPattern,
+    compute_calibration_readback_stats, fine_ring_radii_mm, render_text_full, render_text_tight,
+    CalibrationPattern,
     CalibrationReadbackStats, DiscFamily, DiscParameters, DiscPreset, ImageLayer, ImageTransform,
     LoadedLayer, PresetStore, ProjectDocument, RecentProjectsStore, TextStyle,
 };
@@ -153,6 +154,7 @@ pub struct LayerCacheEntry {
     pub invert_cached: bool,
     pub is_text: bool,
     pub text_base_scale: Option<f64>,
+    pub content_bounds: Option<(u32, u32, u32, u32)>,
     pub light_text_cached: bool,
 }
 
@@ -164,6 +166,7 @@ impl LayerCacheEntry {
             invert_cached: false,
             is_text: false,
             text_base_scale: None,
+            content_bounds: None,
             light_text_cached: false,
         }
     }
@@ -1203,7 +1206,12 @@ impl StudioApp {
             .layer_cache
             .get(&image_path)
             .and_then(|entry| entry.text_base_scale);
-        match render_text_tight(&style, 1024) {
+        let rendered = if style.layout == disc_core::TextLayout::Arc {
+            render_text_full(&style, 1024)
+        } else {
+            render_text_tight(&style, 1024)
+        };
+        match rendered {
             Ok(raster) => {
                 let base_scale = if style.text.trim().is_empty() {
                     old_base.unwrap_or(current_scale)
@@ -1216,9 +1224,11 @@ impl StudioApp {
                     .unwrap_or(current_scale);
                 self.project.layers[idx].transform.scale = base_scale * user_scale;
                 let (w, h) = raster.image.dimensions();
+                let content_bounds = raster.content_bounds;
                 let mut entry = LayerCacheEntry::new(raster.image.into_raw(), w as usize, h as usize);
                 entry.is_text = true;
                 entry.text_base_scale = Some(base_scale);
+                entry.content_bounds = content_bounds;
                 self.layer_cache.insert(image_path, entry);
             }
             Err(e) => {
@@ -1651,12 +1661,14 @@ impl StudioApp {
                     LayerDrawItem {
                         tex: entry.preview_tex.as_ref(),
                         img_size: (entry.rgba.1, entry.rgba.2),
+                        frame_bounds: entry.content_bounds,
                         layer,
                     }
                 } else {
                     LayerDrawItem {
                         tex: None,
                         img_size: (1, 1),
+                        frame_bounds: None,
                         layer,
                     }
                 }
@@ -3893,6 +3905,21 @@ mod tests {
         app.settings.theme = ThemePreset::BreezeLight;
         app.sync_layer_textures(&ctx);
         assert!(!app.layer_cache.values().next().unwrap().light_text_cached);
+    }
+
+    #[test]
+    fn test_arc_text_keeps_disc_centered_raster_with_compact_frame() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx, false);
+        app.add_text_layer();
+        app.project.layers[0].text.as_mut().unwrap().layout = disc_core::TextLayout::Arc;
+        app.refresh_text_layer(0);
+        let entry = app.layer_cache.values().next().unwrap();
+        assert_eq!((entry.rgba.1, entry.rgba.2), (1024, 1024));
+        let bounds = entry.content_bounds.unwrap();
+
+        let items = StudioApp::build_layer_draw_items(&app.project.layers, &app.layer_cache);
+        assert_eq!(items[0].frame_bounds, Some(bounds));
     }
 
     #[test]

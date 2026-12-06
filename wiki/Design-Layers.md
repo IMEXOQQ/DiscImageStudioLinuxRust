@@ -29,7 +29,7 @@ The design editor combines a fast **GPU editing canvas** (color layer display) w
 ## Text layers
 - **Add layer → Text** creates straight horizontal text by default. Multiple lines, a system font selected from installed TTF/OTF fonts, font size, and separate letter, word, and line spacing are supported.
 - Enable **On an arc** in the active layer to bend the same text. **Automatic angle** derives the arc span from text length and radius, preserving physical letter size and spacing as the radius changes; manual angle and direction remain available.
-- The text raster is cropped to its visible content, keeping the transform frame compact without changing physical size or the user's scale adjustment.
+- Straight text is cropped to its visible content. Arc text keeps a full disc-centered raster and scales around the disc center; visible glyph bounds are used only to draw a compact transform frame.
 - On the editing canvas, text automatically switches between black and white to contrast with the theme. This affects only the GPU display texture, not the RGBA data used for preview and writing.
 - The text is rasterized through `ab_glyph`, so it uses the same opacity, brightness, contrast, dithering, duplication, flip, preview, and writing pipeline as image layers.
 - Projects using text remain schema 3. Existing arc-text projects without a saved layout continue to open in arc mode with their original angle.
