@@ -443,22 +443,22 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                         });
 
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(tr("Размер, мм:"));
+                            ui.label(tr("Размер шрифта, мм:"));
                             text_changed |= ui
                                 .add(egui::DragValue::new(&mut style.font_size_mm).speed(0.1).range(0.5..=12.0))
                                 .changed();
-                            ui.label(tr("Буквы, мм:"));
+                            ui.label(tr("Между буквами, мм:"));
                             text_changed |= ui
                                 .add(egui::DragValue::new(&mut style.letter_spacing_mm).speed(0.1).range(-2.0..=5.0))
                                 .changed();
                         });
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(tr("Слова, мм:"));
+                            ui.label(tr("Между словами, мм:"));
                             text_changed |= ui
                                 .add(egui::DragValue::new(&mut style.word_spacing_mm).speed(0.5).range(0.0..=20.0))
                                 .changed();
                             if style.layout == TextLayout::Straight {
-                                ui.label(tr("Строки, мм:"));
+                                ui.label(tr("Между строками, мм:"));
                                 text_changed |= ui
                                     .add(egui::DragValue::new(&mut style.line_spacing_mm).speed(0.5).range(0.0..=20.0))
                                     .changed();
