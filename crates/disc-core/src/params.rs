@@ -431,6 +431,8 @@ pub struct TextStyle {
     pub text: String,
     #[serde(default = "default_text_layout")]
     pub layout: TextLayout,
+    #[serde(default)]
+    pub font_path: Option<String>,
     #[serde(default = "default_text_radius")]
     pub radius_mm: f64,
     #[serde(default = "default_text_size")]
@@ -441,6 +443,10 @@ pub struct TextStyle {
     pub arc_span_deg: f64,
     #[serde(default)]
     pub letter_spacing_mm: f64,
+    #[serde(default)]
+    pub word_spacing_mm: f64,
+    #[serde(default)]
+    pub line_spacing_mm: f64,
     #[serde(default = "default_true")]
     pub clockwise: bool,
 }
@@ -460,11 +466,14 @@ impl Default for TextStyle {
         Self {
             text: "DiscImageStudio".into(),
             layout: TextLayout::Straight,
+            font_path: None,
             radius_mm: 48.0,
             font_size_mm: 6.0,
             center_angle_deg: -90.0,
-            arc_span_deg: 120.0,
+            arc_span_deg: 0.0,
             letter_spacing_mm: 0.0,
+            word_spacing_mm: 0.0,
+            line_spacing_mm: 0.0,
             clockwise: true,
         }
     }

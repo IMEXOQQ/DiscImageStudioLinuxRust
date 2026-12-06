@@ -1,5 +1,5 @@
 use eframe::egui;
-use disc_core::{DiscFamily, DitherAlgorithm, TextLayout};
+use disc_core::{automatic_arc_span_deg, system_fonts, DiscFamily, DitherAlgorithm, TextLayout};
 
 use crate::i18n::tr;
 use crate::app::{DesignSubPane, PaintTool, ProjectStage, StudioApp, WorkspaceMode};
@@ -401,18 +401,70 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                     if let Some(style) = &mut layer.text {
                         ui.label(egui::RichText::new(tr("Текст")).strong().size(12.0));
                         text_changed |= ui
-                            .add(egui::TextEdit::singleline(&mut style.text).desired_width(220.0))
+                            .add(egui::TextEdit::multiline(&mut style.text).desired_width(220.0).desired_rows(3))
                             .changed();
+
+                        let selected_font = style
+                            .font_path
+                            .as_ref()
+                            .and_then(|path| {
+                                system_fonts().iter().find(|font| {
+                                    font.path.to_string_lossy().as_ref() == path.as_str()
+                                })
+                            })
+                            .map(|font| font.name.clone())
+                            .unwrap_or_else(|| tr("Системный по умолчанию").to_string());
+                        ui.horizontal(|ui| {
+                            ui.label(tr("Шрифт:"));
+                            egui::ComboBox::from_id_salt("text_system_font")
+                                .selected_text(selected_font)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(style.font_path.is_none(), tr("Системный по умолчанию"))
+                                        .clicked()
+                                    {
+                                        style.font_path = None;
+                                        text_changed = true;
+                                    }
+                                    for font in system_fonts() {
+                                        let path = font.path.to_string_lossy().to_string();
+                                        if ui
+                                            .selectable_label(
+                                                style.font_path.as_deref() == Some(path.as_str()),
+                                                &font.name,
+                                            )
+                                            .clicked()
+                                        {
+                                            style.font_path = Some(path);
+                                            text_changed = true;
+                                        }
+                                    }
+                                });
+                        });
+
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(tr("Шрифт, мм:"));
+                            ui.label(tr("Размер, мм:"));
                             text_changed |= ui
                                 .add(egui::DragValue::new(&mut style.font_size_mm).speed(0.1).range(0.5..=12.0))
                                 .changed();
-                            ui.label(tr("Интервал, мм:"));
+                            ui.label(tr("Буквы, мм:"));
                             text_changed |= ui
                                 .add(egui::DragValue::new(&mut style.letter_spacing_mm).speed(0.1).range(-2.0..=5.0))
                                 .changed();
                         });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr("Слова, мм:"));
+                            text_changed |= ui
+                                .add(egui::DragValue::new(&mut style.word_spacing_mm).speed(0.5).range(0.0..=20.0))
+                                .changed();
+                            if style.layout == TextLayout::Straight {
+                                ui.label(tr("Строки, мм:"));
+                                text_changed |= ui
+                                    .add(egui::DragValue::new(&mut style.line_spacing_mm).speed(0.5).range(0.0..=20.0))
+                                    .changed();
+                            }
+                        });
+
                         let mut arc_enabled = style.layout == TextLayout::Arc;
                         if ui
                             .checkbox(&mut arc_enabled, tr("По дуге"))
@@ -433,11 +485,25 @@ fn show_layers_and_props(app: &mut StudioApp, ui: &mut egui::Ui) {
                                     .add(egui::DragValue::new(&mut style.center_angle_deg).speed(1.0).range(-180.0..=180.0))
                                     .changed();
                             });
+                            let mut auto_span = style.arc_span_deg <= 0.0;
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(tr("Длина дуги, °:"));
-                                text_changed |= ui
-                                    .add(egui::DragValue::new(&mut style.arc_span_deg).speed(5.0).range(0.0..=360.0))
-                                    .changed();
+                                if ui
+                                    .checkbox(&mut auto_span, tr("Автоматический угол"))
+                                    .on_hover_text(tr("Вычислять угол по длине текста и расстоянию до центра"))
+                                    .changed()
+                                {
+                                    style.arc_span_deg = if auto_span { 0.0 } else { 120.0 };
+                                    text_changed = true;
+                                }
+                                if auto_span {
+                                    if let Ok(angle) = automatic_arc_span_deg(style) {
+                                        ui.label(crate::tf!("{:.1}°", "{:.1}°", angle));
+                                    }
+                                } else {
+                                    text_changed |= ui
+                                        .add(egui::DragValue::new(&mut style.arc_span_deg).speed(5.0).range(1.0..=360.0))
+                                        .changed();
+                                }
                                 text_changed |= ui
                                     .checkbox(&mut style.clockwise, tr("По часовой"))
                                     .changed();

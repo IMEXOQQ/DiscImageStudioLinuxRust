@@ -36,7 +36,7 @@ use disc_core::solver::{
     CircleFit, CurveFitResult, CurveTraceSegment, PhotoRectification,
 };
 use disc_core::{
-    compute_calibration_readback_stats, fine_ring_radii_mm, render_text, CalibrationPattern,
+    compute_calibration_readback_stats, fine_ring_radii_mm, render_text_tight, CalibrationPattern,
     CalibrationReadbackStats, DiscFamily, DiscParameters, DiscPreset, ImageLayer, ImageTransform,
     LoadedLayer, PresetStore, ProjectDocument, RecentProjectsStore, TextStyle,
 };
@@ -151,6 +151,22 @@ pub struct LayerCacheEntry {
     pub rgba: Arc<(Vec<u8>, usize, usize)>,
     pub preview_tex: Option<TextureHandle>,
     pub invert_cached: bool,
+    pub is_text: bool,
+    pub text_base_scale: Option<f64>,
+    pub light_text_cached: bool,
+}
+
+impl LayerCacheEntry {
+    fn new(rgba: Vec<u8>, width: usize, height: usize) -> Self {
+        Self {
+            rgba: Arc::new((rgba, width, height)),
+            preview_tex: None,
+            invert_cached: false,
+            is_text: false,
+            text_base_scale: None,
+            light_text_cached: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1081,11 +1097,7 @@ impl StudioApp {
             .map_err(|e| crate::tf!("Ошибка открытия изображения: {}","Could not open image: {}", e))?;
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
-        let entry = LayerCacheEntry {
-            rgba: Arc::new((rgba.into_raw(), w as usize, h as usize)),
-            preview_tex: None,
-            invert_cached: false,
-        };
+        let entry = LayerCacheEntry::new(rgba.into_raw(), w as usize, h as usize);
         self.layer_cache.insert(key, entry);
         Ok((w as usize, h as usize))
     }
@@ -1116,11 +1128,7 @@ impl StudioApp {
                 let key = format!("memory://{}", name);
                 self.layer_cache.insert(
                     key.clone(),
-                    LayerCacheEntry {
-                        rgba: Arc::new((rgba.into_raw(), w as usize, h as usize)),
-                        preview_tex: None,
-                        invert_cached: false,
-                    },
+                    LayerCacheEntry::new(rgba.into_raw(), w as usize, h as usize),
                 );
                 self.push_new_layer(name.to_string(), key, w as usize, h as usize);
             }
@@ -1186,20 +1194,32 @@ impl StudioApp {
         let Some(layer) = self.project.layers.get(idx) else {
             return;
         };
-        let Some(style) = layer.text.as_ref() else {
+        let Some(style) = layer.text.clone() else {
             return;
         };
-        match render_text(style, 1024) {
-            Ok(image) => {
-                let (w, h) = image.dimensions();
-                self.layer_cache.insert(
-                    layer.image_path.clone(),
-                    LayerCacheEntry {
-                        rgba: Arc::new((image.into_raw(), w as usize, h as usize)),
-                        preview_tex: None,
-                        invert_cached: false,
-                    },
-                );
+        let image_path = layer.image_path.clone();
+        let current_scale = layer.transform.scale;
+        let old_base = self
+            .layer_cache
+            .get(&image_path)
+            .and_then(|entry| entry.text_base_scale);
+        match render_text_tight(&style, 1024) {
+            Ok(raster) => {
+                let base_scale = if style.text.trim().is_empty() {
+                    old_base.unwrap_or(current_scale)
+                } else {
+                    raster.base_scale(self.project.parameters.outer_radius_mm)
+                };
+                let user_scale = old_base
+                    .filter(|old| old.is_finite() && *old > 0.001)
+                    .map(|old| current_scale / old)
+                    .unwrap_or(current_scale);
+                self.project.layers[idx].transform.scale = base_scale * user_scale;
+                let (w, h) = raster.image.dimensions();
+                let mut entry = LayerCacheEntry::new(raster.image.into_raw(), w as usize, h as usize);
+                entry.is_text = true;
+                entry.text_base_scale = Some(base_scale);
+                self.layer_cache.insert(image_path, entry);
             }
             Err(e) => {
                 let pal = self.palette();
@@ -1557,9 +1577,18 @@ impl StudioApp {
             desired_invert.insert(layer.image_path.clone(), layer.transform.invert_colors);
         }
 
+        let background = self.palette().canvas_bg;
+        let canvas_dark = (background.r() as u32 * 299
+            + background.g() as u32 * 587
+            + background.b() as u32 * 114)
+            < 128_000;
         for (path_key, entry) in &mut self.layer_cache {
             let inv = *desired_invert.get(path_key).unwrap_or(&false);
-            if entry.preview_tex.is_some() && entry.invert_cached == inv {
+            let light_text = entry.is_text && (canvas_dark != inv);
+            if entry.preview_tex.is_some()
+                && entry.invert_cached == inv
+                && entry.light_text_cached == light_text
+            {
                 continue;
             }
             let (raw, w, h) = (&entry.rgba.0, entry.rgba.1, entry.rgba.2);
@@ -1586,7 +1615,14 @@ impl StudioApp {
             };
 
             let mut pixels = src_pixels;
-            if inv {
+            if entry.is_text {
+                let value = if light_text { 255 } else { 0 };
+                for px in pixels.chunks_exact_mut(4) {
+                    px[0] = value;
+                    px[1] = value;
+                    px[2] = value;
+                }
+            } else if inv {
                 for px in pixels.chunks_exact_mut(4) {
                     px[0] = 255 - px[0];
                     px[1] = 255 - px[1];
@@ -1600,6 +1636,7 @@ impl StudioApp {
                 TextureOptions::LINEAR,
             ));
             entry.invert_cached = inv;
+            entry.light_text_cached = light_text;
         }
     }
 
@@ -3632,11 +3669,7 @@ mod tests {
         let rgba = vec![255u8, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 0];
         app.layer_cache.insert(
             "mem://layer1.png".into(),
-            LayerCacheEntry {
-                rgba: Arc::new((rgba.clone(), 2, 2)),
-                preview_tex: None,
-                invert_cached: false,
-            },
+            LayerCacheEntry::new(rgba.clone(), 2, 2),
         );
         app.push_design_undo();
         app.project.layers.push(ImageLayer {
@@ -3836,6 +3869,30 @@ mod tests {
         assert_eq!(style.layout, disc_core::TextLayout::Straight);
         assert!(text_layer.image_path.starts_with("text://"));
         assert!(app.layer_cache.contains_key(&text_layer.image_path));
+    }
+
+    #[test]
+    fn test_text_scale_and_theme_contrast_are_preserved() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_with_ctx(ctx.clone(), false);
+        app.add_text_layer();
+        let base = app.layer_cache.values().next().unwrap().text_base_scale.unwrap();
+        assert!(base < 1.0);
+        assert!(app.layer_cache.values().next().unwrap().rgba.1 < 1024);
+
+        app.project.layers[0].transform.scale = base * 1.5;
+        app.refresh_text_layer(0);
+        assert!((app.project.layers[0].transform.scale - base * 1.5).abs() < 1e-9);
+
+        app.settings.theme = ThemePreset::BreezeDark;
+        app.sync_layer_textures(&ctx);
+        let entry = app.layer_cache.values().next().unwrap();
+        assert!(entry.light_text_cached);
+        assert!(entry.rgba.0.chunks_exact(4).filter(|px| px[3] > 0).all(|px| px[..3] == [0, 0, 0]));
+
+        app.settings.theme = ThemePreset::BreezeLight;
+        app.sync_layer_textures(&ctx);
+        assert!(!app.layer_cache.values().next().unwrap().light_text_cached);
     }
 
     #[test]

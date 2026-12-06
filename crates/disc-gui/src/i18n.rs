@@ -683,6 +683,13 @@ pub fn tr(text: &'static str) -> &'static str {
         "Добавить прямой текст; позже его можно изогнуть по дуге" => "Add straight text; it can be bent along an arc later",
         "По дуге" => "On an arc",
         "Изогнуть текст вдоль окружности диска" => "Bend text along the disc circumference",
+        "Системный по умолчанию" => "System default",
+        "Шрифт:" => "Font:",
+        "Буквы, мм:" => "Letters, mm:",
+        "Слова, мм:" => "Words, mm:",
+        "Строки, мм:" => "Lines, mm:",
+        "Автоматический угол" => "Automatic angle",
+        "Вычислять угол по длине текста и расстоянию до центра" => "Calculate the angle from text length and distance to center",
         _ => text,
     }
 }
