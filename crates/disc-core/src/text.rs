@@ -94,7 +94,7 @@ pub fn render_text(style: &TextStyle, dim: u32) -> Result<RgbaImage, String> {
                         let local_x = glyph_x + x as f64 - advance * 0.5;
                         let local_y = glyph_y + y as f64;
                         let angle = char_center_angle + direction * local_x / radius_px;
-                        let radial = radius_px + local_y;
+                        let radial = radius_px - local_y;
                         let x_mm = radial * angle.cos() / (dim as f64 * 0.5) * outer_mm;
                         let y_mm = radial * angle.sin() / (dim as f64 * 0.5) * outer_mm;
                         let px = ((x_mm / outer_mm * 0.5 + 0.5) * dim as f64).round() as i32;
@@ -150,6 +150,29 @@ mod tests {
         let arc = render_text(&style, 512).unwrap();
         assert!(arc.pixels().any(|pixel| pixel[3] > 0));
         assert_ne!(straight.into_raw(), arc.into_raw());
+    }
+
+    #[test]
+    fn arc_text_keeps_glyph_top_toward_outer_rim() {
+        let style = TextStyle {
+            text: "T".into(),
+            layout: TextLayout::Arc,
+            center_angle_deg: -90.0,
+            arc_span_deg: 0.0,
+            ..Default::default()
+        };
+        let image = render_text(&style, 512).unwrap();
+        let baseline_y = 256.0 - 48.0 / 57.0 * 256.0;
+        let max_y = image
+            .enumerate_pixels()
+            .filter(|(_, _, pixel)| pixel[3] > 0)
+            .map(|(_, y, _)| y)
+            .max()
+            .unwrap();
+        assert!(
+            max_y as f64 <= baseline_y + 2.0,
+            "glyph extends below its baseline: max_y={max_y}, baseline_y={baseline_y}"
+        );
     }
 
     #[test]
