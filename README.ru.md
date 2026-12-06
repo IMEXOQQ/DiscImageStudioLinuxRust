@@ -104,10 +104,10 @@ chmod +x install.sh
 ### Сборка версионированного AppImage
 ```bash
 ./scripts/build_appimage.sh
-# dist/DiscImageStudio-0.1.1-x86_64.AppImage
-# dist/DiscImageStudio-0.1.1-x86_64.AppImage.sha256
+# dist/DiscImageStudio-0.1.2-x86_64.AppImage
+# dist/DiscImageStudio-0.1.2-x86_64.AppImage.sha256
 ```
-Скрипт читает версию из `Cargo.toml`, включает инструменты прожига, создаёт симлинк совместимости `DiscImageStudio-x86_64.AppImage` и записывает SHA-256. Проверка: `sha256sum -c dist/DiscImageStudio-0.1.1-x86_64.AppImage.sha256`.
+Скрипт читает версию из `Cargo.toml`, включает инструменты прожига, создаёт симлинк совместимости `DiscImageStudio-x86_64.AppImage` и записывает SHA-256. Проверка: `sha256sum -c dist/DiscImageStudio-0.1.2-x86_64.AppImage.sha256`.
 
 ### Быстрый старт через CLI (`disc-studio`)
 ```bash

@@ -105,10 +105,10 @@ Installed files:
 ### Build the versioned AppImage
 ```bash
 ./scripts/build_appimage.sh
-# dist/DiscImageStudio-0.1.1-x86_64.AppImage
-# dist/DiscImageStudio-0.1.1-x86_64.AppImage.sha256
+# dist/DiscImageStudio-0.1.2-x86_64.AppImage
+# dist/DiscImageStudio-0.1.2-x86_64.AppImage.sha256
 ```
-The script reads the version from `Cargo.toml`, bundles the writing tools, creates a compatibility symlink `DiscImageStudio-x86_64.AppImage`, and writes a SHA-256 checksum. Verify it with `sha256sum -c dist/DiscImageStudio-0.1.1-x86_64.AppImage.sha256`.
+The script reads the version from `Cargo.toml`, bundles the writing tools, creates a compatibility symlink `DiscImageStudio-x86_64.AppImage`, and writes a SHA-256 checksum. Verify it with `sha256sum -c dist/DiscImageStudio-0.1.2-x86_64.AppImage.sha256`.
 
 ### CLI quick start (`disc-studio`)
 ```bash
